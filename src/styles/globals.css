@@ -1,0 +1,339 @@
+/* Copyright (c) 2026 @uziii2208 — MIT License */
+/* Uziii Steam Manager — Deep Obsidian Glassmorphism & Semantic Design Tokens */
+
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: var(--font-active, var(--font-be-vietnam-pro)), ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    'Liberation Mono', monospace;
+  --font-display: var(--font-unbounded), var(--font-active, var(--font-be-vietnam-pro)), ui-sans-serif,
+    system-ui, sans-serif;
+}
+
+:root {
+  --bg-canvas: #090b10;
+  --bg-app-shell: var(--bg-canvas);
+  --bg-chrome: #0b0e15;
+  --bg-overlay: #0f121a;
+  --bg-surface: #131722;
+  --bg-surface-hover: #191f2e;
+  --bg-control: #1c2130;
+  --bg-control-hover: #252c40;
+  --bg-tertiary: #283044;
+  --border-subtle: #181c27;
+  --border-default: #222838;
+  --fg-primary: #f4f6fb;
+  --fg-muted: #8b95ab;
+  --accent: oklch(0.67 0.17 252);
+  --accent-fg: #ffffff;
+  --success: #22c55e;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --font-scale: 1;
+  color-scheme: dark;
+}
+
+:root[data-color-scheme='light'] {
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-family: var(--font-sans);
+  font-size: calc(16px * var(--font-scale, 1));
+  background-color: var(--bg-canvas);
+  color: var(--fg-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--bg-canvas);
+  color: var(--fg-primary);
+  overflow-x: hidden;
+  user-select: none;
+}
+
+input,
+textarea,
+[contenteditable='true'],
+.selectable-text {
+  user-select: text;
+}
+
+/* Custom Slim Dark Scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--bg-tertiary) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklab, var(--bg-tertiary) 85%, var(--fg-muted) 15%);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in oklab, var(--fg-muted) 65%, var(--bg-tertiary) 35%);
+}
+
+/* Semantic Surface & Text Utilities */
+.bg-canvas {
+  background-color: var(--bg-canvas);
+}
+
+.bg-chrome {
+  background-color: var(--bg-chrome);
+}
+
+.bg-overlay {
+  background-color: var(--bg-overlay);
+}
+
+.bg-surface {
+  background-color: var(--bg-surface);
+}
+
+.bg-surface-hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.bg-control {
+  background-color: var(--bg-control);
+}
+
+.bg-control-hover {
+  background-color: var(--bg-control-hover);
+}
+
+.bg-tertiary {
+  background-color: var(--bg-tertiary);
+}
+
+.border-subtle {
+  border-color: var(--border-subtle);
+}
+
+.border-default {
+  border-color: var(--border-default);
+}
+
+.text-fg {
+  color: var(--fg-primary);
+}
+
+.text-muted {
+  color: var(--fg-muted);
+}
+
+.text-accent {
+  color: var(--accent);
+}
+
+/* When ambient WebGL shaders or custom backgrounds are active, allow translucent obsidian surfaces */
+:root[data-ambient='true'] {
+  --bg-app-shell: transparent;
+}
+
+:root[data-ambient='true'] .bg-chrome {
+  background-color: color-mix(in oklab, var(--bg-chrome) 78%, transparent);
+}
+
+:root[data-ambient='true'] .bg-surface {
+  background-color: color-mix(in oklab, var(--bg-surface) 78%, transparent);
+}
+
+:root[data-ambient='true'] .bg-overlay {
+  background-color: color-mix(in oklab, var(--bg-overlay) 84%, transparent);
+}
+
+:root[data-ambient='true'] .surface-glass {
+  background: linear-gradient(
+    165deg,
+    color-mix(in oklab, var(--bg-surface) 74%, transparent) 0%,
+    color-mix(in oklab, var(--bg-overlay) 68%, transparent) 100%
+  );
+}
+
+:root[data-ambient='true'] .signin-auth-rail {
+  background-color: color-mix(in oklab, var(--bg-chrome) 76%, transparent);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+}
+
+:root[data-ambient='true'] .signin-hero-art--active {
+  opacity: 0.34;
+}
+
+:root[data-ambient='true'] .signin-hero-vignette {
+  opacity: 0.52;
+}
+
+/* Frosted Glassmorphism Primitives */
+.surface-glass {
+  background: linear-gradient(
+    165deg,
+    color-mix(in oklab, var(--bg-surface) 84%, transparent) 0%,
+    color-mix(in oklab, var(--bg-overlay) 78%, transparent) 100%
+  );
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  border: 1px solid color-mix(in oklab, var(--border-default) 85%, var(--fg-primary) 8%);
+  box-shadow:
+    0 12px 36px -12px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+}
+
+.toolbar-frosted {
+  background-color: color-mix(in oklab, var(--bg-chrome) 76%, transparent);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border-bottom: 1px solid color-mix(in oklab, var(--border-subtle) 88%, var(--fg-primary) 6%);
+}
+
+/* Sign-In Architectural Hero Typography */
+.signin-hero-word {
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.04;
+  color: color-mix(in oklab, var(--fg-muted) 26%, transparent);
+  -webkit-text-stroke: 1px color-mix(in oklab, var(--border-default) 80%, var(--fg-muted) 20%);
+  transition:
+    color 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    text-shadow 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.signin-hero-word--lit {
+  color: var(--fg-primary);
+  -webkit-text-stroke: 1px color-mix(in oklab, var(--accent) 55%, var(--fg-primary) 45%);
+  text-shadow:
+    0 0 28px color-mix(in oklab, var(--accent) 48%, transparent),
+    0 0 64px color-mix(in oklab, var(--accent) 24%, transparent);
+  transform: translateX(4px);
+}
+
+/* Static Gradient Border & GPU-Composited Hover Shimmer (0% Idle Main-Thread Paint CPU) */
+@keyframes uziii-modal-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes uziii-toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.conic-glow-card {
+  position: relative;
+  isolation: isolate;
+}
+
+.conic-glow-card::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--accent) 62%, transparent) 0%,
+    color-mix(in oklab, var(--border-default) 65%, transparent) 48%,
+    color-mix(in oklab, var(--accent) 42%, transparent) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0.72;
+  transition: opacity 220ms ease;
+  pointer-events: none;
+}
+
+.conic-glow-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  border-radius: inherit;
+  background: radial-gradient(
+    circle at 22% 18%,
+    color-mix(in oklab, var(--accent) 18%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  transform: translateZ(0);
+  transition: opacity 240ms ease;
+  pointer-events: none;
+}
+
+.conic-glow-card:hover::before,
+.conic-glow-card:hover::after {
+  opacity: 1;
+}
+
+.animate-modal-enter {
+  animation: uziii-modal-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-toast-enter {
+  animation: uziii-toast-enter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Window Titlebar Drag Regions for WebView2 Desktop Frame */
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .signin-hero-word--lit {
+    transform: none;
+  }
+}

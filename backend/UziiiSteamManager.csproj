@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>UltraSteamManager</AssemblyName>
+    <RootNamespace>UziiiSteamManager</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Product>Ultra Steam Manager</Product>
+    <Company>@uziii2208</Company>
+    <Authors>@uziii2208</Authors>
+    <Copyright>Copyright © 2026 @uziii2208 (MIT License)</Copyright>
+    <Version>1.1.0</Version>
+    <InformationalVersion>Open Beta Version</InformationalVersion>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
+    <EnableDefaultContentItems>false</EnableDefaultContentItems>
+    <NoWarn>MSB3277</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="app.ico" />
+    <EmbeddedResource Include="wwwroot.zip" Condition="Exists('wwwroot.zip')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SteamKit2" Version="3.4.0" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+
+</Project>
