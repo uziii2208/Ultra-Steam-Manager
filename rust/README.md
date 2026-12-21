@@ -325,3 +325,68 @@ rm -rf /tmp/usm-e2e-p4
 
 Kiểm tra Discord Desktop (tuỳ chọn, chỉ để biết socket có sẵn không):
 `ls "${XDG_RUNTIME_DIR:-/tmp}"/discord-ipc-* 2>/dev/null || echo "no Discord IPC socket"`.
+
+## Phase 5 UI & polish
+
+Phase 5 hoàn thiện GUI native egui/eframe (`ultra-steam-manager`) và Core actor
+(`tokio current_thread` trên thread nền, giao tiếp qua channel + snapshot +
+`request_repaint`). Toàn bộ hướng dẫn tiếng Việt (yêu cầu hệ thống, build, cờ CLI,
+vault/dữ liệu, checklist live test, đo RSS thực tế, khác biệt bản Windows, Ruling 18
+và license) nằm ở [`../docs/rust/README-vi.md`](../docs/rust/README-vi.md).
+
+### Chạy GUI
+
+```bash
+cd rust
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release
+./target/release/ultra-steam-manager
+```
+
+Cờ dòng lệnh:
+
+| Cờ | Mô tả |
+|---|---|
+| `--version` | In `ultra-steam-manager <APP_VERSION>` (vd. `1.2.0`) và thoát. |
+| `--help` | In usage và thoát. |
+| `--mem-report` | In JSON `{"vmRssKb":…,"vmHwmKb":…}` từ `/proc/self/status` rồi thoát (không mở GUI); lỗi đọc → exit 1. |
+| `--data-dir <path>` (hoặc `--data-dir=<path>`) | Ghi đè thư mục dữ liệu cho cả Core lẫn `UltraApp::new_with_data_dir`; mặc định `USM_DATA_DIR` → `$XDG_DATA_HOME/ultra-steam-manager` → `$HOME/.local/share/ultra-steam-manager` → `./.ultra-steam-manager`. |
+| `--verbose` | In thông tin khởi động (version + data dir) ra stderr; không ghi file log, không in secret. |
+
+Cờ lạ/thiếu giá trị `--data-dir` → in lỗi + usage ra stderr, exit code `2`.
+Nên dùng `USM_VAULT_BACKEND=file` khi chạy với data dir tạm/không có keyring.
+
+Đã có đủ các view: SignIn (Local/QR/Credentials + Steam Guard, saved accounts),
+Library/Favorites (virtualized, cover/banner, search VI không dấu, lọc/sort, actions,
+Idle All + batch 32 + countdown, free banner), Idling, Free Games, SAM overlay
+(achievements/stats virtualized, rarity, hidden spoiler, protected, pending, confirm,
+stats commit), Timed Unlocker, Card Farmer, Auto-Idle, Settings 6 tab (18 theme
+preview + ambient CPU, 9 font, custom background, language vi-VN/en-US, Discord,
+Steam API/cookies masked), Global Search `Ctrl+K` (games + achievements, cap 24),
+titlebar frameless + sidebar + tray Open/Hide/Quit + close-to-tray/start-minimized
+với fallback thu nhỏ + toast khi thiếu SNI watcher.
+
+### Kiểm chứng Phase 5
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`:
+  **501 passed, 0 failed** (482 lib + 1 steam_spike + 8 main + 10 usm_cli).
+- `cargo build --release` (profile `opt-level="s"`, `lto="thin"`, `codegen-units=1`,
+  `panic="abort"`, `strip=true`): binary `target/release/ultra-steam-manager`
+  **20.563.456 bytes (~20,6 MB)**.
+- Live smoke read-only (2026-12-21, GNOME Wayland, temp data dir, không đăng nhập):
+  `--version` → `ultra-steam-manager 1.2.0`; `--mem-report` →
+  `{"vmRssKb":9020,"vmHwmKb":9020}`; cờ lạ exit 2; GUI chạy ổn định không panic,
+  SIGTERM thoát sạch; tray SNI đăng ký thật (`org.kde.StatusNotifierItem-…`) với
+  `startMinimized=true`.
+- RSS thực đo (release, idle, chưa đăng nhập, 2026-12-21, GNOME Wayland): cửa sổ
+  **VmRSS 140.944 kB (~138 MB, VmHWM 142.532 kB)**; ẩn tray SNI 5 phút
+  **VmRSS 143.424 kB (~140 MB, CPU 0,1%)** (chi tiết +
+  breakdown mapping và cách đo trong `docs/rust/README-vi.md`). Các mục tiêu <40 MB
+  tray / 50–70 MB cửa sổ của spec **chưa đạt** trên máy này; phần lớn RSS đến từ
+  driver OpenGL/Mesa/NVIDIA (`libLLVM` ~42 MB, `libnvidia-gpucomp` ~22 MB, ...). Số
+  đo được báo cáo thật.
+
+Parity audit đầy đủ (spec §2/§5.7), các sai khác nhỏ đã biết (SAM hidden dùng
+spoiler thay blur, farmer Scan dùng lại nhãn refresh, ngày UTC, remember UI-only,
+Ctrl+K close query, ...) và ghi chú Ruling 18 / license nằm trong
+[`../docs/rust/README-vi.md`](../docs/rust/README-vi.md).
