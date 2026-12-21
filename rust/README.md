@@ -63,3 +63,85 @@ và spike `steam_spike` + live smoke anon/QR.
 Chưa thuộc Plan 1 (sẽ làm ở Plan 2–4): Steam engine đầy đủ (Session/QR/Guard,
 idling, SAM update stats, library merge, Web API/Community XML, artwork, free
 games, Discord RPC, automation), GUI egui và Polish/release.
+
+## Headless CLI (Phase 2)
+
+`usm_cli` là CLI không giao diện cho các thao tác phiên Steam (đăng nhập QR/local,
+tự động resume, đổi tài khoản, đăng xuất, cập nhật persona). Kết quả in JSON ra
+stdout; lỗi in ra stderr; exit code `0` thành công, `1` lỗi runtime, `2` lỗi cú
+pháp. Refresh token không bao giờ được in ra.
+
+### Build và chạy
+
+```bash
+cd rust
+cargo build --bin usm_cli
+cargo run --bin usm_cli -- <command> [--data-dir <path>]
+```
+
+Cú pháp:
+
+```bash
+usm_cli [--data-dir <path>] <command>
+```
+
+`--data-dir` có thể đặt trước hoặc sau command; nếu lặp lại, lần cuối thắng.
+Mặc định là `default_data_dir()` (`USM_DATA_DIR` → `$XDG_DATA_HOME/ultra-steam-manager`
+→ `$HOME/.local/share/ultra-steam-manager` → `./.ultra-steam-manager`).
+
+Các lệnh:
+
+| Lệnh | Mô tả |
+|---|---|
+| `login qr` | Tạo phiên đăng nhập QR, in `QR URL:` + mã QR terminal, chờ tối đa 180s; in JSON tài khoản khi được duyệt |
+| `login local [--steam-id <id>]` | Gắn tài khoản Steam local (mặc định tài khoản mới nhất trong `loginusers.vdf`) |
+| `accounts` | In `activeAccountKey`, `savedAccounts`, `isSteamInstalled`, `isSteamRunning` (không mở CM session) |
+| `status` | Gọi `initialize_and_auto_resume()` rồi in `activeAccount`, `isCmLoggedOn`, `savedAccounts`, `steamInstalled`, `steamRunning` (thêm `resumeError` nếu resume lỗi; exit 1 khi đó) |
+| `switch <key>` | Chuyển sang tài khoản đã lưu (vd. `local:765...` hoặc `steamkit:765...`) |
+| `logout [key]` | Đăng xuất/xoá phiên đã lưu; in `{"activeAccount": ...}` |
+| `persona <state> [--custom <text>]` | Cập nhật persona (`Online`, `Busy`, `Away`, `Snooze`, `LookingToTrade`, `LookingToPlay`, `Invisible`); tự resume tài khoản active trước khi cập nhật |
+
+### Biến môi trường
+
+- `USM_DATA_DIR` — thư mục dữ liệu (preferences, sessions, cache, `secrets.key`).
+- `USM_STEAM_PATH` — đường dẫn cài đặt Steam (ghi đè dò tự động `~/.steam/...`,
+  `~/.local/share/Steam`, ...).
+- `USM_VAULT_BACKEND=file` — buộc Secret Vault dùng key file
+  `<data_dir>/secrets.key` (mode `0600`) thay vì keyring Secret Service. Hữu ích
+  cho E2E/headless không có keyring.
+
+### E2E local (không cần quét QR)
+
+```bash
+cd rust
+export PATH="$HOME/.cargo/bin:$PATH"
+rm -rf /tmp/usm-e2e
+export USM_DATA_DIR=/tmp/usm-e2e USM_VAULT_BACKEND=file
+
+cargo run --bin usm_cli -- accounts
+cargo run --bin usm_cli -- login local
+cargo run --bin usm_cli -- status       # process mới: auto-resume tài khoản local
+cargo run --bin usm_cli -- persona Away
+cargo run --bin usm_cli -- accounts     # thấy personaState="Away"
+cargo run --bin usm_cli -- logout       # activeAccount=null
+```
+
+Kiểm tra vault: `/tmp/usm-e2e/secrets.key` phải có mode `0600` và không có
+refresh token dạng plaintext trong các file JSON.
+
+### E2E QR (cần người quét bằng Steam Mobile)
+
+```bash
+rm -rf /tmp/usm-e2e-qr
+export USM_DATA_DIR=/tmp/usm-e2e-qr USM_VAULT_BACKEND=file
+
+cargo run --bin usm_cli -- login qr
+# Quét QR và approve trên Steam Mobile → in JSON tài khoản và thoát (exit 0).
+# Nếu không quét, lệnh tự kết thúc sau 180s với exit 1.
+
+cargo run --bin usm_cli -- status
+# Process mới tự resume từ refresh token đã lưu mã hoá: activeAccount != null,
+# isCmLoggedOn = true.
+```
+
+Không chia sẻ URL QR hoặc file `secrets.key`/`sessions.json` chứa dữ liệu phiên.
