@@ -5,18 +5,22 @@
 //! serialized through [`SteamEngine::session_gate`]; no method that acquires
 //! the gate may call another method that acquires it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use steamkit::base::generated::steam_language::{EPersonaState, EResult};
+use steamkit::base::client_msg::{ClientMsgProtobuf, IClientMsg};
+use steamkit::base::generated::steam_language::{EMsg, EOSType, EPersonaState, EResult};
 use steamkit::error::SteamError;
 use steamkit::steam::authentication::auth_session_details::AuthSessionDetails;
 use steamkit::steam::handlers::steam_apps::callbacks::{License, LicenseListCallback};
+use steamkit::steam::handlers::steam_apps::steam_apps::SteamApps;
 use steamkit::steam::handlers::steam_friends::steam_friends::SteamFriends;
+use steamkit::steam::handlers::steam_unified_messages::steam_unified_messages::SteamUnifiedMessages;
 use steamkit::steam::handlers::steam_user::callbacks::{
     AccountInfoCallback, LoggedOnCallback, PlayingSessionStateCallback,
 };
@@ -24,16 +28,32 @@ use steamkit::steam::handlers::steam_user::steam_user::{LogOnDetails, SteamUser}
 use steamkit::steam::steam_client::callback_mgr::callback_mgr::SubscriptionId;
 use steamkit::steam::steam_client::callbacks::{ConnectedCallback, DisconnectedCallback};
 use steamkit::steam::steam_client::steam_client::SteamClient;
+use steamkit::types::game_id::{GameID, GameType};
 use steamkit::types::steam_id::SteamID;
+use steamkit_protos::steam::{
+    c_msg_client_games_played, c_msg_client_store_user_stats2, CMsgClientGamesPlayed,
+    CMsgClientGetUserStats, CMsgClientKickPlayingSession, CMsgClientStoreUserStats2,
+    CMsgClientStoreUserStatsResponse,
+};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::models::{normalize_persona_state, AccountProfile, AUTH_MODE_LOCAL, AUTH_MODE_STEAMKIT};
+use crate::models::{
+    normalize_persona_state, AccountProfile, AchievementItem, GameItem, GameSamData, StatItem,
+    AUTH_MODE_LOCAL, AUTH_MODE_STEAMKIT,
+};
+use crate::services::http::HttpClient;
 use crate::services::local_steam::LocalSteam;
 use crate::storage::{Storage, StorageError};
 
 use super::credentials::GuardSession;
+use super::job_wait::JobWaiter;
+use super::sam::{
+    compose_sam_data, compute_modified_achievement_blocks, encode_stat_value,
+    update_sam_state_after_store, CachedSamState, SamUserStatsHandler,
+};
+use super::schema::{parse_schema, parse_schema_file};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const ANON_LOGON_TIMEOUT: Duration = Duration::from_secs(12);
@@ -54,6 +74,36 @@ const LOGON_DISCONNECTED_MESSAGE: &str = "Kết nối tới máy chủ Steam b�
 const SESSION_EXPIRED_MESSAGE: &str = "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.";
 const LOGON_SUPERSEDED_MESSAGE: &str = "Phiên đăng nhập đã bị hủy hoặc thay thế.";
 pub(crate) const ENGINE_SHUTTING_DOWN_MESSAGE: &str = "Ứng dụng đang tắt, không thể đăng nhập.";
+
+const MAX_STEAM_CONCURRENT_SLOTS: usize = 32;
+const SAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const SAM_RETRY_DELAY: Duration = Duration::from_millis(350);
+const STORE_STATS_TIMEOUT: Duration = Duration::from_secs(10);
+const TEMP_GAME_SESSION_DELAY: Duration = Duration::from_millis(220);
+const TEMP_FREE_LICENSE_TIMEOUT: Duration = Duration::from_millis(2500);
+const BATCH_FREE_LICENSE_TIMEOUT: Duration = Duration::from_secs(8);
+const CLAIM_FREE_LICENSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Proto2 default for an absent `eresult` field (`EResult::Fail`).
+const ERESULT_DEFAULT_VALUE: i32 = 2;
+
+const LOCAL_ACHIEVEMENT_MODE_ERROR: &str = "Chế độ 'Steam trên máy' chỉ cho phép xem thử. Hãy đăng nhập qua Quét mã QR hoặc Tài khoản Steam để ghi thành tựu thật lên máy chủ Valve!";
+const LOCAL_STATS_MODE_ERROR: &str = "Chế độ 'Steam trên máy' chỉ cho phép xem thử. Hãy đăng nhập qua Quét mã QR hoặc Tài khoản Steam để lưu chỉ số thống kê thật lên máy chủ Valve!";
+const RECONNECTING_MESSAGE: &str =
+    "Đang kết nối lại máy chủ Steam CM, vui lòng thử lại sau vài giây.";
+const NO_ACHIEVEMENT_SCHEMA_MESSAGE: &str = "Máy chủ Steam CM không trả về schema thành tựu cho trò chơi này (hãy kiểm tra bạn đang sở hữu bản quyền game còn hiệu lực).";
+const NO_STATS_SCHEMA_MESSAGE: &str =
+    "Máy chủ Steam CM không trả về schema chỉ số cho trò chơi này.";
+const CLAIM_APP_ID_INVALID_MESSAGE: &str = "AppID không hợp lệ.";
+const CLAIM_LOGIN_REQUIRED_MESSAGE: &str =
+    "Vui lòng đăng nhập tài khoản Steam trước khi nhận game miễn phí.";
+const CLAIM_CM_REQUIRED_MESSAGE: &str =
+    "Cần đăng nhập qua Quét mã QR hoặc Tài khoản Steam để nhận trực tiếp giấy phép vào tài khoản.";
+const CLAIM_TIMEOUT_MESSAGE: &str = "Quá thời gian chờ phản hồi từ máy chủ Steam CM.";
+const CLAIM_GRANTED_MESSAGE: &str =
+    "Đã kích hoạt giấy phép miễn phí trực tiếp vào tài khoản Steam của bạn!";
+const CLAIM_ALREADY_LICENSED_MESSAGE: &str =
+    "Trò chơi / Gói nội dung này đã có sẵn trong tài khoản Steam của bạn.";
+const CLAIM_STORE_REQUIRED_MESSAGE: &str = "Gói khuyến mãi 100% này yêu cầu xác nhận giỏ hàng 0₫ trên Steam Store — đang mở trang nhận game...";
 
 /// State machine of a QR login session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -210,10 +260,26 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Cloned session handles for operations that must not hold the engine state
+/// lock across an await.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct SessionHandles {
+    pub(crate) client: Arc<SteamClient>,
+    pub(crate) steam_user: Arc<SteamUser>,
+    pub(crate) steam_friends: Arc<SteamFriends>,
+    pub(crate) steam_apps: Arc<SteamApps>,
+    pub(crate) steam_unified: Arc<SteamUnifiedMessages>,
+    pub(crate) sam_handler: Arc<SamUserStatsHandler>,
+}
+
 struct CmSession {
     client: Arc<SteamClient>,
     steam_user: Arc<SteamUser>,
     steam_friends: Arc<SteamFriends>,
+    steam_apps: Arc<SteamApps>,
+    steam_unified: Arc<SteamUnifiedMessages>,
+    sam_handler: Arc<SamUserStatsHandler>,
     intentional_disconnect: Arc<AtomicBool>,
     pump_cancel: CancellationToken,
     subscriptions: Vec<SubscriptionId>,
@@ -231,6 +297,9 @@ struct LogonResources {
     client: Arc<SteamClient>,
     steam_user: Arc<SteamUser>,
     steam_friends: Arc<SteamFriends>,
+    steam_apps: Arc<SteamApps>,
+    steam_unified: Arc<SteamUnifiedMessages>,
+    sam_handler: Arc<SamUserStatsHandler>,
     intentional_disconnect: Arc<AtomicBool>,
     pump_cancel: CancellationToken,
     subscriptions: Vec<SubscriptionId>,
@@ -246,6 +315,9 @@ impl LogonResources {
             client: Arc::clone(&self.client),
             steam_user: Arc::clone(&self.steam_user),
             steam_friends: Arc::clone(&self.steam_friends),
+            steam_apps: Arc::clone(&self.steam_apps),
+            steam_unified: Arc::clone(&self.steam_unified),
+            sam_handler: Arc::clone(&self.sam_handler),
             intentional_disconnect: Arc::clone(&self.intentional_disconnect),
             pump_cancel: self.pump_cancel.clone(),
             subscriptions: std::mem::take(&mut self.subscriptions),
@@ -297,10 +369,8 @@ struct EngineState {
     is_cm_logged_on: bool,
     cm_steam_id: Option<u64>,
     /// License list kept for the idling/license work in Plan 3.
-    #[allow(dead_code)]
     owned_licenses: Vec<License>,
-    /// Playing-session blocked flag consumed by the idling work in Plan 3.
-    #[allow(dead_code)]
+    /// Set when Steam reports another client holds the playing session.
     playing_session_blocked: bool,
     last_username: Option<String>,
     last_refresh_token: Option<String>,
@@ -333,10 +403,16 @@ fn decide_logon_commit(
 pub struct SteamEngine {
     storage: Arc<Storage>,
     local_steam: Arc<LocalSteam>,
+    http: HttpClient,
     session_gate: AsyncMutex<()>,
+    sam_gate: AsyncMutex<()>,
     qr_sessions: Mutex<HashMap<String, QrCtx>>,
     pub(crate) pending_guards: Mutex<HashMap<String, Arc<GuardSession>>>,
     state: Mutex<EngineState>,
+    sam_cache: Mutex<HashMap<(String, i32), CachedSamState>>,
+    licensed_app_ids: Mutex<HashSet<i32>>,
+    requested_free_license_apps: Mutex<HashSet<i32>>,
+    games_cache: Mutex<HashMap<String, Vec<GameItem>>>,
     shutting_down: AtomicBool,
     reconnect_in_flight: AtomicBool,
     reconnect_epoch: AtomicU64,
@@ -347,7 +423,9 @@ impl SteamEngine {
         Arc::new(Self {
             storage,
             local_steam,
+            http: HttpClient::new(),
             session_gate: AsyncMutex::new(()),
+            sam_gate: AsyncMutex::new(()),
             qr_sessions: Mutex::new(HashMap::new()),
             pending_guards: Mutex::new(HashMap::new()),
             state: Mutex::new(EngineState {
@@ -364,6 +442,10 @@ impl SteamEngine {
                 reconnect_cancel: None,
                 reconnect_task: None,
             }),
+            sam_cache: Mutex::new(HashMap::new()),
+            licensed_app_ids: Mutex::new(HashSet::new()),
+            requested_free_license_apps: Mutex::new(HashSet::new()),
+            games_cache: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             reconnect_in_flight: AtomicBool::new(false),
             reconnect_epoch: AtomicU64::new(0),
@@ -384,6 +466,82 @@ impl SteamEngine {
         self.qr_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_sam_cache(&self) -> MutexGuard<'_, HashMap<(String, i32), CachedSamState>> {
+        self.sam_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_licensed_app_ids(&self) -> MutexGuard<'_, HashSet<i32>> {
+        self.licensed_app_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_requested_free_license_apps(&self) -> MutexGuard<'_, HashSet<i32>> {
+        self.requested_free_license_apps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_games_cache(&self) -> MutexGuard<'_, HashMap<String, Vec<GameItem>>> {
+        self.games_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Snapshot of the active CM session handles. Returns `None` unless the
+    /// engine is logged on, and never holds the state lock while awaiting.
+    pub(crate) fn session_handles(&self) -> Option<SessionHandles> {
+        let state = self.lock_state();
+        if !state.is_cm_logged_on {
+            return None;
+        }
+        state.session.as_ref().map(|session| SessionHandles {
+            client: Arc::clone(&session.client),
+            steam_user: Arc::clone(&session.steam_user),
+            steam_friends: Arc::clone(&session.steam_friends),
+            steam_apps: Arc::clone(&session.steam_apps),
+            steam_unified: Arc::clone(&session.steam_unified),
+            sam_handler: Arc::clone(&session.sam_handler),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cm_client(&self) -> Option<Arc<SteamClient>> {
+        self.session_handles().map(|handles| handles.client)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cm_steam_apps(&self) -> Option<Arc<SteamApps>> {
+        self.session_handles().map(|handles| handles.steam_apps)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cm_steam_unified(&self) -> Option<Arc<SteamUnifiedMessages>> {
+        self.session_handles().map(|handles| handles.steam_unified)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cm_steam_friends(&self) -> Option<Arc<SteamFriends>> {
+        self.session_handles().map(|handles| handles.steam_friends)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cm_steam_user(&self) -> Option<Arc<SteamUser>> {
+        self.session_handles().map(|handles| handles.steam_user)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sam_handler(&self) -> Option<Arc<SamUserStatsHandler>> {
+        self.session_handles().map(|handles| handles.sam_handler)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cm_licenses(&self) -> Vec<License> {
+        self.lock_state().owned_licenses.clone()
     }
 
     pub async fn initialize_and_auto_resume(
@@ -1006,6 +1164,20 @@ impl SteamEngine {
             .map_err(|err| {
                 EngineError::Steam(format!("SteamFriends handler unavailable: {err}"))
             })?;
+        let steam_apps = client
+            .get_required_handler::<SteamApps>()
+            .map_err(|err| EngineError::Steam(format!("SteamApps handler unavailable: {err}")))?;
+        let steam_unified = client
+            .get_required_handler::<SteamUnifiedMessages>()
+            .map_err(|err| {
+                EngineError::Steam(format!("SteamUnifiedMessages handler unavailable: {err}"))
+            })?;
+        client
+            .add_handler(SamUserStatsHandler::new())
+            .map_err(|err| EngineError::Steam(format!("SamUserStatsHandler unavailable: {err}")))?;
+        let sam_handler = client
+            .get_required_handler::<SamUserStatsHandler>()
+            .map_err(|err| EngineError::Steam(format!("SamUserStatsHandler unavailable: {err}")))?;
 
         let (connected_sender, connected_rx) = SharedSender::<Result<(), String>>::new();
         let connected_sender = Arc::new(connected_sender);
@@ -1186,6 +1358,9 @@ impl SteamEngine {
             client: Arc::clone(&client),
             steam_user: Arc::clone(&steam_user),
             steam_friends: Arc::clone(&steam_friends),
+            steam_apps: Arc::clone(&steam_apps),
+            steam_unified: Arc::clone(&steam_unified),
+            sam_handler: Arc::clone(&sam_handler),
             intentional_disconnect: Arc::clone(&intentional),
             pump_cancel: pump_cancel.clone(),
             subscriptions: vec![
@@ -1587,6 +1762,852 @@ impl SteamEngine {
         Ok(saved)
     }
 
+    // =========================================================================
+    // SAM engine operations, temporary game session and free license claim
+    // =========================================================================
+
+    pub fn get_known_game_name(&self, app_id: i32) -> String {
+        let steam_id = self
+            .lock_state()
+            .active_account
+            .as_ref()
+            .map(|account| account.steam_id.clone());
+        if let Some(steam_id) = steam_id {
+            let games = self.lock_games_cache();
+            if let Some(list) = games.get(&steam_id) {
+                if let Some(hit) = list
+                    .iter()
+                    .find(|game| game.app_id == app_id && !game.name.trim().is_empty())
+                {
+                    return hit.name.clone();
+                }
+            }
+        }
+        format!("App {app_id}")
+    }
+
+    /// Hook for the idling pool batch (Task 4); no idling pool exists yet.
+    fn current_idling_batch(&self) -> Vec<i32> {
+        Vec::new()
+    }
+
+    /// Sends `ClientGamesPlayed` for the given apps (capped at 32), optionally
+    /// kicking a stale playing-session lock and ensuring free licenses.
+    pub(crate) fn broadcast_games_played(
+        self: &Arc<Self>,
+        apps: &[i32],
+        claim_session_if_blocked: bool,
+    ) {
+        let Some(handles) = self.session_handles() else {
+            return;
+        };
+        if !handles.client.is_connected() {
+            return;
+        }
+
+        let limited: Vec<i32> = apps
+            .iter()
+            .take(MAX_STEAM_CONCURRENT_SLOTS)
+            .copied()
+            .collect();
+
+        if !limited.is_empty()
+            && claim_session_if_blocked
+            && self.lock_state().playing_session_blocked
+        {
+            let mut kick = ClientMsgProtobuf::<CMsgClientKickPlayingSession>::new(
+                EMsg::ClientKickPlayingSession,
+            );
+            kick.body_mut().only_stop_game = Some(false);
+            if handles.client.send(&kick).is_ok() {
+                self.lock_state().playing_session_blocked = false;
+            }
+        }
+
+        if !limited.is_empty() {
+            self.ensure_free_licenses_for_batch(&limited, &handles);
+        }
+
+        let custom_status = self
+            .active_account()
+            .and_then(|account| account.custom_status)
+            .filter(|value| !value.trim().is_empty());
+        let body = build_games_played_packet(&limited, custom_status.as_deref());
+        let mut message = ClientMsgProtobuf::<CMsgClientGamesPlayed>::new(EMsg::ClientGamesPlayed);
+        message.set_body(body);
+        let _ = handles.client.send(&message);
+    }
+
+    fn ensure_free_licenses_for_batch(
+        self: &Arc<Self>,
+        batch_apps: &[i32],
+        handles: &SessionHandles,
+    ) {
+        if !self.is_cm_logged_on() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let candidates: Vec<u32> = {
+            let licensed = self.lock_licensed_app_ids();
+            let mut requested = self.lock_requested_free_license_apps();
+            batch_apps
+                .iter()
+                .copied()
+                .filter(|id| *id > 0 && !licensed.contains(id) && requested.insert(*id))
+                .map(|id| id as u32)
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+
+        let engine = Arc::clone(self);
+        let steam_apps = Arc::clone(&handles.steam_apps);
+        let batch: Vec<i32> = batch_apps.to_vec();
+        runtime.spawn(async move {
+            let result = tokio::time::timeout(
+                BATCH_FREE_LICENSE_TIMEOUT,
+                steam_apps.request_free_licenses(&candidates),
+            )
+            .await;
+            if let Ok(Ok(callback)) = result {
+                if callback.result() == EResult::OK && !callback.granted_apps().is_empty() {
+                    {
+                        let mut licensed = engine.lock_licensed_app_ids();
+                        for granted in callback.granted_apps() {
+                            licensed.insert(*granted as i32);
+                        }
+                    }
+                    engine.broadcast_games_played(&batch, false);
+                }
+            }
+        });
+    }
+
+    async fn with_temp_game_session<T>(
+        self: &Arc<Self>,
+        app_id: i32,
+        action: impl Future<Output = T>,
+    ) -> T {
+        if self.is_cm_logged_on() {
+            if let Some(handles) = self.session_handles() {
+                let should_request = {
+                    let licensed = self.lock_licensed_app_ids();
+                    if licensed.contains(&app_id) {
+                        false
+                    } else {
+                        let mut requested = self.lock_requested_free_license_apps();
+                        requested.insert(app_id)
+                    }
+                };
+                if should_request {
+                    let result = tokio::time::timeout(
+                        TEMP_FREE_LICENSE_TIMEOUT,
+                        handles.steam_apps.request_free_licenses(&[app_id as u32]),
+                    )
+                    .await;
+                    if let Ok(Ok(callback)) = result {
+                        if callback.result() == EResult::OK {
+                            let mut licensed = self.lock_licensed_app_ids();
+                            for granted in callback.granted_apps() {
+                                licensed.insert(*granted as i32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut temporarily_added = false;
+        if self.is_cm_logged_on() {
+            let active_batch = self.current_idling_batch();
+            if !active_batch.contains(&app_id) {
+                temporarily_added = true;
+                let mut with_target = Vec::with_capacity(MAX_STEAM_CONCURRENT_SLOTS);
+                with_target.push(app_id);
+                with_target.extend(
+                    active_batch
+                        .into_iter()
+                        .take(MAX_STEAM_CONCURRENT_SLOTS - 1),
+                );
+                self.broadcast_games_played(&with_target, true);
+            }
+        }
+
+        let _guard = TempGameSessionGuard {
+            engine: Arc::clone(self),
+            restore: temporarily_added,
+        };
+        if temporarily_added {
+            tokio::time::sleep(TEMP_GAME_SESSION_DELAY).await;
+        }
+        action.await
+    }
+
+    async fn try_fetch_cm_sam_data(
+        self: &Arc<Self>,
+        steam_id: &str,
+        app_id: i32,
+        fallback_name: &str,
+        language: &str,
+    ) -> Option<GameSamData> {
+        let _sam_gate = self.sam_gate.lock().await;
+        let action = self.try_fetch_cm_sam_data_internal(steam_id, app_id, fallback_name, language);
+        self.with_temp_game_session(app_id, action).await
+    }
+
+    async fn try_fetch_cm_sam_data_internal(
+        &self,
+        steam_id: &str,
+        app_id: i32,
+        fallback_name: &str,
+        language: &str,
+    ) -> Option<GameSamData> {
+        if !self.is_cm_logged_on() {
+            return None;
+        }
+        let handles = self.session_handles()?;
+        let steam_id64 = steam_id.parse::<u64>().ok()?;
+        let game_id = GameID::from_app_id(app_id).to_u64();
+
+        let mut response = None;
+        for attempt in 0..2 {
+            let job = handles.client.get_next_job_id();
+            let job_value = job.value();
+            let rx = handles.sam_handler.wait_get(job_value, Some(game_id));
+            let mut request =
+                ClientMsgProtobuf::<CMsgClientGetUserStats>::new(EMsg::ClientGetUserStats);
+            request.set_source_job_id(job);
+            {
+                let body = request.body_mut();
+                body.game_id = Some(game_id);
+                body.schema_local_version = Some(-1);
+                body.crc_stats = Some(0);
+                body.steam_id_for_user = Some(steam_id64);
+            }
+            if handles.client.send(&request).is_err() {
+                handles.sam_handler.cancel_get(job_value);
+                if attempt == 0 {
+                    tokio::time::sleep(SAM_RETRY_DELAY).await;
+                    continue;
+                }
+                return None;
+            }
+            let Some(reply) = JobWaiter::wait_with_timeout(rx, SAM_REQUEST_TIMEOUT).await else {
+                handles.sam_handler.cancel_get(job_value);
+                if attempt == 0 {
+                    tokio::time::sleep(SAM_RETRY_DELAY).await;
+                    continue;
+                }
+                return None;
+            };
+            let eresult = eresult_or_fail(reply.eresult);
+            if eresult == EResult::OK {
+                response = Some(reply);
+                break;
+            }
+            if attempt == 0 {
+                tokio::time::sleep(SAM_RETRY_DELAY).await;
+            }
+        }
+        let response = response?;
+
+        let schema_cache_dir = self.storage.root_dir().join("cache").join("schemas");
+        let cached_schema_path = schema_cache_dir.join(format!("UserGameStatsSchema_{app_id}.bin"));
+        let key = (steam_id.to_string(), app_id);
+
+        let mut schema = None;
+        if let Some(schema_bytes) = response.schema.as_ref().filter(|bytes| !bytes.is_empty()) {
+            schema = parse_schema(schema_bytes, app_id, language).ok();
+            if std::fs::create_dir_all(&schema_cache_dir).is_ok() {
+                let _ = std::fs::write(&cached_schema_path, schema_bytes);
+            }
+        }
+        if schema.is_none() {
+            schema = self
+                .lock_sam_cache()
+                .get(&key)
+                .map(|state| state.schema.clone());
+        }
+        if schema.is_none() && cached_schema_path.is_file() {
+            schema = parse_schema_file(&cached_schema_path, app_id, language).ok();
+        }
+        if schema.is_none() {
+            if let Some(steam_path) = self.local_steam.steam_install_path() {
+                let disk_schema_path = steam_path
+                    .join("appcache")
+                    .join("stats")
+                    .join(format!("UserGameStatsSchema_{app_id}.bin"));
+                schema = parse_schema_file(&disk_schema_path, app_id, language).ok();
+            }
+        }
+        let schema = schema?;
+
+        let mut raw_stats: HashMap<u32, u32> = HashMap::new();
+        for stat in &response.stats {
+            raw_stats.insert(stat.stat_id.unwrap_or(0), stat.stat_value.unwrap_or(0));
+        }
+        let mut unlock_times: HashMap<(u32, u8), i64> = HashMap::new();
+        for block in &response.achievement_blocks {
+            let achievement_id = block.achievement_id.unwrap_or(0);
+            for (bit, timestamp) in block.unlock_time.iter().take(32).enumerate() {
+                let timestamp = i64::from(*timestamp);
+                if timestamp > 0 {
+                    unlock_times.insert((achievement_id, bit as u8), timestamp);
+                    let mask = raw_stats.entry(achievement_id).or_insert(0);
+                    *mask |= 1u32.wrapping_shl(bit as u32);
+                }
+            }
+        }
+
+        self.lock_sam_cache().insert(
+            key,
+            CachedSamState {
+                crc_stats: response.crc_stats.unwrap_or(0),
+                schema: schema.clone(),
+                raw_stats: raw_stats.clone(),
+                unlock_times: unlock_times.clone(),
+            },
+        );
+
+        Some(
+            compose_sam_data(
+                &self.http,
+                app_id,
+                fallback_name,
+                "steamkit_cm",
+                &schema,
+                &raw_stats,
+                &unlock_times,
+                language,
+            )
+            .await,
+        )
+    }
+
+    async fn send_store_user_stats2(
+        &self,
+        steam_id: &str,
+        app_id: i32,
+        crc_stats: u32,
+        stat_mutations: &HashMap<u32, u32>,
+    ) -> Result<CMsgClientStoreUserStatsResponse, EngineError> {
+        let handles = self
+            .session_handles()
+            .ok_or_else(|| EngineError::Steam("Chưa kết nối tới máy chủ Steam CM.".to_string()))?;
+        let steam_id64 = steam_id
+            .parse::<u64>()
+            .map_err(|_| EngineError::Steam("SteamID không hợp lệ.".to_string()))?;
+        let game_id = GameID::from_app_id(app_id).to_u64();
+        let job = handles.client.get_next_job_id();
+        let job_value = job.value();
+        let rx = handles.sam_handler.wait_store(job_value, Some(game_id));
+
+        let mut message =
+            ClientMsgProtobuf::<CMsgClientStoreUserStats2>::new(EMsg::ClientStoreUserStats2);
+        message.set_source_job_id(job);
+        {
+            let body = message.body_mut();
+            body.game_id = Some(game_id);
+            body.settor_steam_id = Some(steam_id64);
+            body.settee_steam_id = Some(steam_id64);
+            body.crc_stats = Some(crc_stats);
+            body.explicit_reset = Some(false);
+            body.stats = stat_mutations
+                .iter()
+                .map(
+                    |(&stat_id, &stat_value)| c_msg_client_store_user_stats2::Stats {
+                        stat_id: Some(stat_id),
+                        stat_value: Some(stat_value),
+                    },
+                )
+                .collect();
+        }
+        if let Err(err) = handles.client.send(&message) {
+            handles.sam_handler.cancel_store(job_value);
+            return Err(EngineError::Steam(err.to_string()));
+        }
+        match JobWaiter::wait_with_timeout(rx, STORE_STATS_TIMEOUT).await {
+            Some(response) => Ok(response),
+            None => {
+                handles.sam_handler.cancel_store(job_value);
+                Err(EngineError::Timeout(
+                    "Quá thời gian chờ phản hồi từ máy chủ Steam CM.".to_string(),
+                ))
+            }
+        }
+    }
+
+    fn stored_cm_credentials(&self, steam_id: &str) -> Option<(String, String, AccountProfile)> {
+        let key = format!("{AUTH_MODE_STEAMKIT}:{steam_id}");
+        let record = self.storage.find_record(&key)?;
+        let token = self
+            .storage
+            .decrypt_refresh_token(&record)
+            .filter(|token| !token.trim().is_empty())?;
+        Some((record.username.clone(), token, record.to_profile()))
+    }
+
+    fn update_cached_game_achievement_counts(
+        &self,
+        steam_id: &str,
+        app_id: i32,
+        sam: &GameSamData,
+    ) {
+        let mut cache = self.lock_games_cache();
+        if let Some(list) = cache.get_mut(steam_id) {
+            if let Some(item) = list.iter_mut().find(|game| game.app_id == app_id) {
+                item.achievements_total = Some(sam.achievements.len() as i32);
+                item.achievements_unlocked = Some(
+                    sam.achievements
+                        .iter()
+                        .filter(|achievement| achievement.achieved)
+                        .count() as i32,
+                );
+            }
+        }
+    }
+
+    pub async fn get_sam_data(self: &Arc<Self>, app_id: i32) -> Result<GameSamData, EngineError> {
+        let mut account = self.active_account().ok_or(EngineError::NotLoggedIn)?;
+        let prefs = self.storage.get_preferences();
+        let fallback_name = self.get_known_game_name(app_id);
+
+        // Local mode with a stored SteamKit CM session for the same SteamID
+        // upgrades to a real CM session automatically.
+        if account.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
+            if let Some((username, token, hint)) = self.stored_cm_credentials(&account.steam_id) {
+                if let Ok(profile) = self
+                    .logon_with_refresh_token(&username, &token, Some(hint))
+                    .await
+                {
+                    account = profile;
+                }
+            }
+        }
+
+        if account.mode.eq_ignore_ascii_case(AUTH_MODE_STEAMKIT) && self.is_cm_logged_on() {
+            if let Some(data) = self
+                .try_fetch_cm_sam_data(&account.steam_id, app_id, &fallback_name, &prefs.language)
+                .await
+            {
+                self.update_cached_game_achievement_counts(&account.steam_id, app_id, &data);
+                return Ok(data);
+            }
+        }
+
+        if let Some(raw) =
+            self.local_steam
+                .load_local_sam_raw_for(&account.steam_id, app_id, &prefs.language)
+        {
+            let data = compose_sam_data(
+                &self.http,
+                app_id,
+                &fallback_name,
+                "local_schema",
+                &raw.schema,
+                &raw.stat_values,
+                &raw.unlock_times,
+                &prefs.language,
+            )
+            .await;
+            self.update_cached_game_achievement_counts(&account.steam_id, app_id, &data);
+            return Ok(data);
+        }
+
+        if let Some(api_key) = prefs
+            .steam_web_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            if let Some(data) = self
+                .local_steam
+                .fetch_web_api_sam(
+                    &account.steam_id,
+                    app_id,
+                    &fallback_name,
+                    &prefs.language,
+                    api_key,
+                )
+                .await
+            {
+                self.update_cached_game_achievement_counts(&account.steam_id, app_id, &data);
+                return Ok(data);
+            }
+        }
+
+        Ok(GameSamData {
+            app_id,
+            game_name: fallback_name,
+            achievements: Vec::new(),
+            stats: Vec::new(),
+            source: if account.mode.eq_ignore_ascii_case(AUTH_MODE_STEAMKIT) {
+                "steamkit_cm".to_string()
+            } else {
+                "local_schema".to_string()
+            },
+        })
+    }
+
+    pub async fn update_sam_achievements(
+        self: &Arc<Self>,
+        app_id: i32,
+        unlock_ids: &[String],
+        lock_ids: &[String],
+    ) -> Result<GameSamData, EngineError> {
+        let mut account = self.active_account().ok_or(EngineError::NotLoggedIn)?;
+        let prefs = self.storage.get_preferences();
+        let fallback_name = self.get_known_game_name(app_id);
+
+        if account.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
+            let Some((username, token, hint)) = self.stored_cm_credentials(&account.steam_id)
+            else {
+                return Err(EngineError::Steam(LOCAL_ACHIEVEMENT_MODE_ERROR.to_string()));
+            };
+            account = self
+                .logon_with_refresh_token(&username, &token, Some(hint))
+                .await?;
+        }
+
+        if !self.is_cm_logged_on() {
+            return Err(EngineError::Steam(RECONNECTING_MESSAGE.to_string()));
+        }
+
+        let _sam_gate = self.sam_gate.lock().await;
+        let unlock_set: HashSet<String> = unlock_ids.iter().cloned().collect();
+        let lock_set: HashSet<String> = lock_ids.iter().cloned().collect();
+        let engine = Arc::clone(self);
+        self.with_temp_game_session(app_id, async move {
+            let key = (account.steam_id.clone(), app_id);
+            let mut state = engine.lock_sam_cache().get(&key).cloned();
+            if state.is_none() {
+                engine
+                    .try_fetch_cm_sam_data_internal(
+                        &account.steam_id,
+                        app_id,
+                        &fallback_name,
+                        &prefs.language,
+                    )
+                    .await;
+                state = engine.lock_sam_cache().get(&key).cloned();
+            }
+            let Some(mut state) = state else {
+                return Err(EngineError::Steam(
+                    NO_ACHIEVEMENT_SCHEMA_MESSAGE.to_string(),
+                ));
+            };
+
+            let mut modified_blocks = compute_modified_achievement_blocks(
+                &state.schema,
+                &state.raw_stats,
+                &state.unlock_times,
+                &unlock_set,
+                &lock_set,
+            );
+
+            if !modified_blocks.is_empty() {
+                let mut store_response = engine
+                    .send_store_user_stats2(
+                        &account.steam_id,
+                        app_id,
+                        state.crc_stats,
+                        &modified_blocks,
+                    )
+                    .await?;
+                let mut result = eresult_or_fail(store_response.eresult);
+                let out_of_date = store_response.stats_out_of_date.unwrap_or(false);
+
+                if result != EResult::OK || out_of_date {
+                    let refreshed = engine
+                        .try_fetch_cm_sam_data_internal(
+                            &account.steam_id,
+                            app_id,
+                            &fallback_name,
+                            &prefs.language,
+                        )
+                        .await;
+                    if refreshed.is_some() {
+                        let refreshed_state = engine.lock_sam_cache().get(&key).cloned();
+                        if let Some(refreshed_state) = refreshed_state {
+                            state = refreshed_state;
+                            modified_blocks = compute_modified_achievement_blocks(
+                                &state.schema,
+                                &state.raw_stats,
+                                &state.unlock_times,
+                                &unlock_set,
+                                &lock_set,
+                            );
+                            if !modified_blocks.is_empty() {
+                                store_response = engine
+                                    .send_store_user_stats2(
+                                        &account.steam_id,
+                                        app_id,
+                                        state.crc_stats,
+                                        &modified_blocks,
+                                    )
+                                    .await?;
+                                result = eresult_or_fail(store_response.eresult);
+                            }
+                        }
+                    }
+                }
+
+                if result != EResult::OK {
+                    return Err(EngineError::Steam(format!(
+                        "Steam CM từ chối lưu thay đổi ({result:?}). Một số thành tựu có thể được bảo vệ phía máy chủ (Server-Side)."
+                    )));
+                }
+
+                update_sam_state_after_store(
+                    &mut state,
+                    store_response.crc_stats.unwrap_or(0),
+                    &HashMap::new(),
+                    &modified_blocks,
+                    now_unix_seconds(),
+                );
+                engine.lock_sam_cache().insert(key.clone(), state.clone());
+            }
+
+            if let Some(refreshed) = engine
+                .try_fetch_cm_sam_data_internal(
+                    &account.steam_id,
+                    app_id,
+                    &fallback_name,
+                    &prefs.language,
+                )
+                .await
+            {
+                engine.update_cached_game_achievement_counts(
+                    &account.steam_id,
+                    app_id,
+                    &refreshed,
+                );
+                return Ok(refreshed);
+            }
+
+            let composed = compose_sam_data(
+                &engine.http,
+                app_id,
+                &fallback_name,
+                "steamkit_cm",
+                &state.schema,
+                &state.raw_stats,
+                &state.unlock_times,
+                &prefs.language,
+            )
+            .await;
+            engine.update_cached_game_achievement_counts(&account.steam_id, app_id, &composed);
+            Ok(composed)
+        })
+        .await
+    }
+
+    pub async fn update_sam_stats(
+        self: &Arc<Self>,
+        app_id: i32,
+        updates: &[(String, f64)],
+    ) -> Result<GameSamData, EngineError> {
+        let mut account = self.active_account().ok_or(EngineError::NotLoggedIn)?;
+        let prefs = self.storage.get_preferences();
+        let fallback_name = self.get_known_game_name(app_id);
+
+        if account.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
+            let Some((username, token, hint)) = self.stored_cm_credentials(&account.steam_id)
+            else {
+                return Err(EngineError::Steam(LOCAL_STATS_MODE_ERROR.to_string()));
+            };
+            account = self
+                .logon_with_refresh_token(&username, &token, Some(hint))
+                .await?;
+        }
+
+        if !self.is_cm_logged_on() {
+            return Err(EngineError::Steam(RECONNECTING_MESSAGE.to_string()));
+        }
+
+        let _sam_gate = self.sam_gate.lock().await;
+        let updates: Vec<(String, f64)> = updates.to_vec();
+        let engine = Arc::clone(self);
+        self.with_temp_game_session(app_id, async move {
+            let key = (account.steam_id.clone(), app_id);
+            let mut state = engine.lock_sam_cache().get(&key).cloned();
+            if state.is_none() {
+                engine
+                    .try_fetch_cm_sam_data_internal(
+                        &account.steam_id,
+                        app_id,
+                        &fallback_name,
+                        &prefs.language,
+                    )
+                    .await;
+                state = engine.lock_sam_cache().get(&key).cloned();
+            }
+            let Some(mut state) = state else {
+                return Err(EngineError::Steam(NO_STATS_SCHEMA_MESSAGE.to_string()));
+            };
+
+            let mut modified_stats: HashMap<u32, u32> = HashMap::new();
+            for (id, value) in &updates {
+                let Some(def) = state
+                    .schema
+                    .stats
+                    .iter()
+                    .find(|def| def.id.eq_ignore_ascii_case(id))
+                else {
+                    continue;
+                };
+                if def.protected_by_server {
+                    continue;
+                }
+                let stat_id = def.stat_num as u32;
+                modified_stats.insert(stat_id, encode_stat_value(def.kind, *value));
+            }
+
+            if !modified_stats.is_empty() {
+                let store_response = engine
+                    .send_store_user_stats2(
+                        &account.steam_id,
+                        app_id,
+                        state.crc_stats,
+                        &modified_stats,
+                    )
+                    .await?;
+                let result = eresult_or_fail(store_response.eresult);
+                if result != EResult::OK {
+                    return Err(EngineError::Steam(format!(
+                        "Steam CM từ chối lưu chỉ số ({result:?})."
+                    )));
+                }
+                state.crc_stats = store_response.crc_stats.unwrap_or(0);
+                for (stat_id, value) in &modified_stats {
+                    state.raw_stats.insert(*stat_id, *value);
+                }
+                engine.lock_sam_cache().insert(key.clone(), state.clone());
+            }
+
+            if let Some(refreshed) = engine
+                .try_fetch_cm_sam_data_internal(
+                    &account.steam_id,
+                    app_id,
+                    &fallback_name,
+                    &prefs.language,
+                )
+                .await
+            {
+                engine.update_cached_game_achievement_counts(&account.steam_id, app_id, &refreshed);
+                return Ok(refreshed);
+            }
+
+            let composed = compose_sam_data(
+                &engine.http,
+                app_id,
+                &fallback_name,
+                "steamkit_cm",
+                &state.schema,
+                &state.raw_stats,
+                &state.unlock_times,
+                &prefs.language,
+            )
+            .await;
+            engine.update_cached_game_achievement_counts(&account.steam_id, app_id, &composed);
+            Ok(composed)
+        })
+        .await
+    }
+
+    pub async fn reset_sam(
+        self: &Arc<Self>,
+        app_id: i32,
+        reset_stats: bool,
+    ) -> Result<GameSamData, EngineError> {
+        let current = self.get_sam_data(app_id).await?;
+        let lock_ids = sam_lock_ids(&current.achievements);
+        let mut updated = if !lock_ids.is_empty() {
+            self.update_sam_achievements(app_id, &[], &lock_ids).await?
+        } else {
+            current
+        };
+
+        if reset_stats && !updated.stats.is_empty() {
+            let zero_stats = sam_zero_stat_mutations(&updated.stats);
+            if !zero_stats.is_empty() {
+                updated = self.update_sam_stats(app_id, &zero_stats).await?;
+            }
+        }
+        Ok(updated)
+    }
+
+    pub async fn claim_free_license(
+        self: &Arc<Self>,
+        app_id: i32,
+        parent_app_id: Option<i32>,
+    ) -> Result<(bool, String), EngineError> {
+        if app_id <= 0 {
+            return Ok((false, CLAIM_APP_ID_INVALID_MESSAGE.to_string()));
+        }
+
+        let Some(account) = self.active_account() else {
+            return Ok((false, CLAIM_LOGIN_REQUIRED_MESSAGE.to_string()));
+        };
+
+        if account.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
+            if let Some((username, token, hint)) = self.stored_cm_credentials(&account.steam_id) {
+                let _ = self
+                    .logon_with_refresh_token(&username, &token, Some(hint))
+                    .await;
+            }
+        }
+
+        if !self.is_cm_logged_on() {
+            return Ok((false, CLAIM_CM_REQUIRED_MESSAGE.to_string()));
+        }
+        let Some(handles) = self.session_handles() else {
+            return Ok((false, CLAIM_CM_REQUIRED_MESSAGE.to_string()));
+        };
+
+        let mut to_request: Vec<u32> = Vec::new();
+        if let Some(parent) = parent_app_id {
+            if parent > 0 && parent != app_id {
+                to_request.push(parent as u32);
+            }
+        }
+        to_request.push(app_id as u32);
+
+        let callback = match tokio::time::timeout(
+            CLAIM_FREE_LICENSE_TIMEOUT,
+            handles.steam_apps.request_free_licenses(&to_request),
+        )
+        .await
+        {
+            Err(_) => return Ok((false, CLAIM_TIMEOUT_MESSAGE.to_string())),
+            Ok(Err(err)) => return Ok((false, err.to_string())),
+            Ok(Ok(callback)) => callback,
+        };
+
+        if callback.result() == EResult::OK {
+            {
+                let mut licensed = self.lock_licensed_app_ids();
+                for granted in callback.granted_apps() {
+                    licensed.insert(*granted as i32);
+                }
+            }
+            if callback.granted_apps().contains(&(app_id as u32))
+                || !callback.granted_packages().is_empty()
+            {
+                self.lock_games_cache().remove(&account.steam_id);
+                return Ok((true, CLAIM_GRANTED_MESSAGE.to_string()));
+            }
+            if self.lock_licensed_app_ids().contains(&app_id) {
+                return Ok((true, CLAIM_ALREADY_LICENSED_MESSAGE.to_string()));
+            }
+        }
+
+        Ok((false, CLAIM_STORE_REQUIRED_MESSAGE.to_string()))
+    }
+
     pub async fn shutdown(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.cancel_reconnect();
@@ -1751,6 +2772,84 @@ impl SteamEngine {
             handle.abort();
         }
     }
+}
+
+/// Restores the idling batch after a temporary SAM game session. Runs on
+/// normal completion, error, or future cancellation (drop).
+struct TempGameSessionGuard {
+    engine: Arc<SteamEngine>,
+    restore: bool,
+}
+
+impl Drop for TempGameSessionGuard {
+    fn drop(&mut self) {
+        if self.restore {
+            let batch = self.engine.current_idling_batch();
+            self.engine.broadcast_games_played(&batch, false);
+        }
+    }
+}
+
+fn eresult_or_fail(value: Option<i32>) -> EResult {
+    EResult::from_value(value.unwrap_or(ERESULT_DEFAULT_VALUE)).unwrap_or(EResult::Invalid)
+}
+
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn build_games_played_packet(apps: &[i32], custom_status: Option<&str>) -> CMsgClientGamesPlayed {
+    let custom_status = custom_status.filter(|value| !value.trim().is_empty());
+    let mut body = CMsgClientGamesPlayed {
+        client_os_type: Some(EOSType::Windows10.value() as u32),
+        ..Default::default()
+    };
+    if apps.is_empty() {
+        if let Some(status) = custom_status {
+            let mut game_id = GameID::from_value(0);
+            game_id.set_app_type(GameType::Shortcut);
+            game_id.set_mod_id(u32::MAX);
+            body.games_played
+                .push(c_msg_client_games_played::GamePlayed {
+                    game_id: Some(game_id.to_u64()),
+                    game_extra_info: Some(status.to_string()),
+                    ..Default::default()
+                });
+        }
+    } else {
+        for (index, app_id) in apps.iter().enumerate() {
+            body.games_played
+                .push(c_msg_client_games_played::GamePlayed {
+                    game_id: Some(GameID::from_app_id(*app_id).to_u64()),
+                    game_extra_info: if index == 0 {
+                        custom_status.map(ToString::to_string)
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                });
+        }
+    }
+    body
+}
+
+fn sam_lock_ids(achievements: &[AchievementItem]) -> Vec<String> {
+    achievements
+        .iter()
+        .filter(|achievement| achievement.achieved && !achievement.protected_by_server)
+        .map(|achievement| achievement.id.clone())
+        .collect()
+}
+
+fn sam_zero_stat_mutations(stats: &[StatItem]) -> Vec<(String, f64)> {
+    stats
+        .iter()
+        .filter(|stat| !stat.protected_by_server && !stat.increment_only)
+        .map(|stat| (stat.id.clone(), 0.0))
+        .collect()
 }
 
 async fn cleanup_qr_ephemeral(
@@ -2388,6 +3487,14 @@ mod tests {
         let client = SteamClient::new();
         let steam_user = client.get_required_handler::<SteamUser>().unwrap();
         let steam_friends = client.get_required_handler::<SteamFriends>().unwrap();
+        let steam_apps = client.get_required_handler::<SteamApps>().unwrap();
+        let steam_unified = client
+            .get_required_handler::<SteamUnifiedMessages>()
+            .unwrap();
+        client.add_handler(SamUserStatsHandler::new()).unwrap();
+        let sam_handler = client
+            .get_required_handler::<SamUserStatsHandler>()
+            .unwrap();
         let subscription = client.subscribe::<ConnectedCallback>(Box::new(|_| {}));
         assert_eq!(client.callback_manager().subscription_count(), 1);
 
@@ -2409,6 +3516,9 @@ mod tests {
             client: Arc::clone(&client),
             steam_user,
             steam_friends,
+            steam_apps,
+            steam_unified,
+            sam_handler,
             intentional_disconnect: Arc::clone(&intentional),
             pump_cancel: cancel.clone(),
             subscriptions: vec![subscription],
@@ -2425,5 +3535,219 @@ mod tests {
         assert_eq!(client.callback_manager().subscription_count(), 0);
         assert!(pump_aborted.load(Ordering::SeqCst));
         assert!(anti_aborted.load(Ordering::SeqCst));
+    }
+
+    fn local_profile(steam_id: &str) -> AccountProfile {
+        AccountProfile {
+            key: format!("local:{steam_id}"),
+            mode: AUTH_MODE_LOCAL.into(),
+            steam_id: steam_id.into(),
+            username: "localuser".into(),
+            persona_name: "Local User".into(),
+            avatar_url: None,
+            persona_state: "Online".into(),
+            custom_status: None,
+        }
+    }
+
+    fn activate_profile(engine: &Arc<SteamEngine>, profile: AccountProfile) {
+        engine.storage.upsert_account(&profile, None).unwrap();
+        engine.lock_state().active_account = Some(profile);
+    }
+
+    #[test]
+    fn known_game_name_uses_games_cache_or_fallback() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.get_known_game_name(123), "App 123");
+
+        activate_profile(&engine, local_profile("76561198000000001"));
+        assert_eq!(engine.get_known_game_name(123), "App 123");
+
+        engine.lock_games_cache().insert(
+            "76561198000000001".to_string(),
+            vec![GameItem {
+                app_id: 730,
+                name: "Counter-Strike 2".to_string(),
+                playtime_minutes: 0,
+                last_played_unix: 0,
+                achievements_unlocked: None,
+                achievements_total: None,
+                card_drops_remaining: None,
+                cover_url: None,
+                header_url: None,
+                hero_url: None,
+            }],
+        );
+        assert_eq!(engine.get_known_game_name(730), "Counter-Strike 2");
+        assert_eq!(engine.get_known_game_name(731), "App 731");
+    }
+
+    #[test]
+    fn build_games_played_packet_matches_csharp_shape() {
+        let packet = build_games_played_packet(&[730, 10], Some("Playing"));
+        assert_eq!(packet.client_os_type, Some(16));
+        assert_eq!(packet.games_played.len(), 2);
+        assert_eq!(packet.games_played[0].game_id, Some(730));
+        assert_eq!(
+            packet.games_played[0].game_extra_info.as_deref(),
+            Some("Playing")
+        );
+        assert_eq!(packet.games_played[1].game_id, Some(10));
+        assert_eq!(packet.games_played[1].game_extra_info, None);
+
+        // Empty batch with a custom status sends a single shortcut entry.
+        let shortcut = build_games_played_packet(&[], Some("Custom"));
+        assert_eq!(shortcut.client_os_type, Some(16));
+        assert_eq!(shortcut.games_played.len(), 1);
+        assert_eq!(
+            shortcut.games_played[0].game_id,
+            Some(0xFFFF_FFFF_0200_0000)
+        );
+        assert_eq!(
+            shortcut.games_played[0].game_extra_info.as_deref(),
+            Some("Custom")
+        );
+
+        // Whitespace custom status is treated as absent.
+        let empty = build_games_played_packet(&[], Some("   "));
+        assert!(empty.games_played.is_empty());
+        let blank_status = build_games_played_packet(&[730], Some("   "));
+        assert_eq!(blank_status.games_played.len(), 1);
+        assert_eq!(blank_status.games_played[0].game_extra_info, None);
+    }
+
+    #[tokio::test]
+    async fn sam_operations_require_active_account() {
+        let (_dir, engine) = test_engine();
+        let expected = "Chưa đăng nhập tài khoản Steam.";
+
+        assert_eq!(
+            engine.get_sam_data(730).await.unwrap_err().to_string(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .update_sam_achievements(730, &[], &[])
+                .await
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .update_sam_stats(730, &[])
+                .await
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            engine.reset_sam(730, false).await.unwrap_err().to_string(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn local_mode_sam_updates_require_cm_logon() {
+        let (_dir, engine) = test_engine();
+        activate_profile(&engine, local_profile("76561198000000001"));
+
+        let achievements_err = engine
+            .update_sam_achievements(730, &["ACH".to_string()], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(achievements_err.to_string(), LOCAL_ACHIEVEMENT_MODE_ERROR);
+
+        let stats_err = engine
+            .update_sam_stats(730, &[("Score".to_string(), 1.0)])
+            .await
+            .unwrap_err();
+        assert_eq!(stats_err.to_string(), LOCAL_STATS_MODE_ERROR);
+
+        let (granted, message) = engine.claim_free_license(730, None).await.unwrap();
+        assert!(!granted);
+        assert_eq!(message, CLAIM_CM_REQUIRED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn steamkit_disconnected_sam_updates_report_reconnecting() {
+        let (_dir, engine) = test_engine();
+        activate_profile(&engine, sample_profile());
+
+        let achievements_err = engine
+            .update_sam_achievements(730, &[], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(achievements_err.to_string(), RECONNECTING_MESSAGE);
+
+        let stats_err = engine.update_sam_stats(730, &[]).await.unwrap_err();
+        assert_eq!(stats_err.to_string(), RECONNECTING_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn claim_free_license_validation_errors() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.claim_free_license(0, None).await.unwrap(),
+            (false, CLAIM_APP_ID_INVALID_MESSAGE.to_string())
+        );
+        assert_eq!(
+            engine.claim_free_license(-5, Some(1)).await.unwrap(),
+            (false, CLAIM_APP_ID_INVALID_MESSAGE.to_string())
+        );
+        assert_eq!(
+            engine.claim_free_license(730, None).await.unwrap(),
+            (false, CLAIM_LOGIN_REQUIRED_MESSAGE.to_string())
+        );
+    }
+
+    #[test]
+    fn reset_helpers_filter_protected_entries() {
+        let achievements = vec![
+            AchievementItem {
+                id: "ACH_A".into(),
+                achieved: true,
+                ..Default::default()
+            },
+            AchievementItem {
+                id: "ACH_PROTECTED".into(),
+                achieved: true,
+                protected_by_server: true,
+                ..Default::default()
+            },
+            AchievementItem {
+                id: "ACH_LOCKED".into(),
+                achieved: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(sam_lock_ids(&achievements), vec!["ACH_A".to_string()]);
+
+        let stats = vec![
+            StatItem {
+                id: "Score".into(),
+                ..Default::default()
+            },
+            StatItem {
+                id: "Protected".into(),
+                protected_by_server: true,
+                ..Default::default()
+            },
+            StatItem {
+                id: "IncrementOnly".into(),
+                increment_only: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            sam_zero_stat_mutations(&stats),
+            vec![("Score".to_string(), 0.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_games_played_without_session_is_noop() {
+        let (_dir, engine) = test_engine();
+        engine.broadcast_games_played(&[730], true);
     }
 }
