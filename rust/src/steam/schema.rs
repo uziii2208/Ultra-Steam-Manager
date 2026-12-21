@@ -392,12 +392,7 @@ pub fn parse_schema(
                 }
 
                 let display = bit_kv.get("display");
-                let token = display
-                    .and_then(|node| node.get("name"))
-                    .and_then(|name| name.get("token"))
-                    .and_then(node_text)
-                    .filter(|value| !value.trim().is_empty());
-                let ach_id = token.unwrap_or(bit_name);
+                let ach_id = bit_name;
 
                 let localized_name =
                     resolve_localized(display.and_then(|node| node.get("name")), language);
@@ -530,9 +525,23 @@ pub fn read_local_user_stats(bytes: &[u8]) -> Result<LocalUserStats, SchemaError
     let mut stat_values: HashMap<u32, u32> = HashMap::new();
     let mut unlock_times: HashMap<(u32, u8), i64> = HashMap::new();
 
-    let children = match kv.get("stats") {
+    let scope = if kv.children.len() == 1
+        && kv.children[0].value.is_none()
+        && !kv.children[0].children.is_empty()
+    {
+        &kv.children[0]
+    } else if let Some(cache) = kv
+        .get("cache")
+        .filter(|node| node.value.is_none() && !node.children.is_empty())
+    {
+        cache
+    } else {
+        &kv
+    };
+
+    let children = match scope.get("stats") {
         Some(stats_node) if !stats_node.children.is_empty() => &stats_node.children,
-        _ => &kv.children,
+        _ => &scope.children,
     };
 
     for entry in children {
@@ -811,8 +820,47 @@ mod tests {
         }
         let schema = parse_schema_file(&path, 2406770, "en-US").unwrap();
         assert_eq!(schema.achievements.len(), 1);
-        assert_eq!(schema.achievements[0].id, "NEW_ACHIEVEMENT_12_0_NAME");
+        assert_eq!(schema.achievements[0].id, "BodycamZombie");
         assert_eq!(schema.achievements[0].name, "Bodycam Zombie");
+    }
+
+    #[test]
+    fn reads_local_user_stats_through_cache_wrapper() {
+        let bytes = root(&[container(
+            "cache",
+            &[
+                entry_i32("crc", 123),
+                entry_i32("PendingChanges", 0),
+                container(
+                    "12",
+                    &[
+                        entry_i32("data", 0b11),
+                        container(
+                            "AchievementTimes",
+                            &[entry_i32("0", 1700000000), entry_i32("2", 1700000005)],
+                        ),
+                    ],
+                ),
+            ],
+        )]);
+        let (vals, times) = read_local_user_stats(&bytes).unwrap();
+        assert_eq!(vals.get(&12), Some(&3));
+        assert_eq!(times.get(&(12, 0)), Some(&1700000000));
+        assert_eq!(times.get(&(12, 2)), Some(&1700000005));
+    }
+
+    #[test]
+    fn reads_real_local_user_stats_when_present() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(home)
+            .join(".local/share/Steam/appcache/stats/UserGameStats_1337616952_730.bin");
+        if !path.exists() {
+            return;
+        }
+        let (vals, _times) = read_local_user_stats_file(&path).unwrap();
+        assert!(!vals.is_empty());
     }
 
     #[test]
