@@ -55,11 +55,10 @@ pub fn parse_pics_package_appids(kv: &KeyValue) -> Vec<u32> {
         .collect()
 }
 
-/// Parses a PICS app product into a `GameItem` when it is a named `game`
-/// product. Artwork is ingested separately from the `common` node.
-pub fn parse_pics_app_product(kv: &KeyValue, app_id: u32) -> Option<GameItem> {
+/// Parses a PICS app `common` node into a `GameItem` when it is a named
+/// `game` product.
+pub fn parse_pics_app_common(app_id: u32, common: &KeyValue) -> Option<GameItem> {
     let app_id = i32::try_from(app_id).ok().filter(|id| *id > 0)?;
-    let common = kv.get("common");
     if common == KeyValue::invalid() {
         return None;
     }
@@ -83,6 +82,31 @@ pub fn parse_pics_app_product(kv: &KeyValue, app_id: u32) -> Option<GameItem> {
         header_url: None,
         hero_url: None,
     })
+}
+
+/// Parses a PICS app product into a `GameItem` when it is a named `game`
+/// product. Artwork is ingested separately from the `common` node.
+pub fn parse_pics_app_product(app_id: u32, kv: &KeyValue) -> Option<GameItem> {
+    parse_pics_app_common(app_id, kv.get("common"))
+}
+
+/// Merges `incoming` into `existing` without losing richer metadata:
+/// playtime and last-played are the max of both, and a blank or
+/// `App {id}` placeholder name is replaced by a real incoming name.
+pub fn merge_game_item(existing: &mut GameItem, incoming: &GameItem) {
+    existing.playtime_minutes = existing.playtime_minutes.max(incoming.playtime_minutes);
+    existing.last_played_unix = existing.last_played_unix.max(incoming.last_played_unix);
+    if !incoming.name.trim().is_empty()
+        && (existing.name.trim().is_empty() || existing.name.starts_with("App "))
+    {
+        existing.name = incoming.name.clone();
+    }
+}
+
+/// Whether a new (possibly empty) library result should replace an existing
+/// non-empty cache. An empty refresh must never clobber a valid offline cache.
+pub fn should_replace_cached_games(existing_nonempty: bool, new_empty: bool) -> bool {
+    !(existing_nonempty && new_empty)
 }
 
 /// Sorts games by playtime descending, then name (case-insensitive)
@@ -214,7 +238,9 @@ mod tests {
         let mut kv = KeyValue::with_name("appinfo");
         kv.set("common", common);
 
-        let game = parse_pics_app_product(&kv, 620).unwrap();
+        let game = parse_pics_app_product(620, &kv).unwrap();
+        let from_common = parse_pics_app_common(620, kv.get("common")).unwrap();
+        assert_eq!(from_common, game);
         assert_eq!(game.app_id, 620);
         assert_eq!(game.name, "Portal 2");
         assert_eq!(game.playtime_minutes, 0);
@@ -228,26 +254,26 @@ mod tests {
         dlc_common.set("name", key_value("name", "Some DLC"));
         let mut dlc = KeyValue::with_name("appinfo");
         dlc.set("common", dlc_common);
-        assert!(parse_pics_app_product(&dlc, 100).is_none());
+        assert!(parse_pics_app_product(100, &dlc).is_none());
 
         let mut blank_common = KeyValue::with_name("common");
         blank_common.set("type", key_value("type", "game"));
         blank_common.set("name", key_value("name", "   "));
         let mut blank = KeyValue::with_name("appinfo");
         blank.set("common", blank_common);
-        assert!(parse_pics_app_product(&blank, 101).is_none());
+        assert!(parse_pics_app_product(101, &blank).is_none());
 
         let mut missing_name_common = KeyValue::with_name("common");
         missing_name_common.set("type", key_value("type", "game"));
         let mut missing_name = KeyValue::with_name("appinfo");
         missing_name.set("common", missing_name_common);
-        assert!(parse_pics_app_product(&missing_name, 102).is_none());
+        assert!(parse_pics_app_product(102, &missing_name).is_none());
 
         let mut no_common = KeyValue::with_name("appinfo");
         no_common.set("other", key_value("other", "x"));
-        assert!(parse_pics_app_product(&no_common, 103).is_none());
-        assert!(parse_pics_app_product(&KeyValue::new(), 104).is_none());
-        assert!(parse_pics_app_product(&dlc, 0).is_none());
+        assert!(parse_pics_app_product(103, &no_common).is_none());
+        assert!(parse_pics_app_product(104, &KeyValue::new()).is_none());
+        assert!(parse_pics_app_product(0, &dlc).is_none());
     }
 
     #[test]
@@ -257,7 +283,93 @@ mod tests {
         common.set("name", key_value("name", "Half-Life"));
         let mut kv = KeyValue::with_name("appinfo");
         kv.set("common", common);
-        assert_eq!(parse_pics_app_product(&kv, 70).unwrap().name, "Half-Life");
+        assert_eq!(parse_pics_app_product(70, &kv).unwrap().name, "Half-Life");
+    }
+
+    #[test]
+    fn merge_replaces_placeholder_name_and_takes_maxima() {
+        let mut existing = GameItem {
+            app_id: 730,
+            name: "App 730".to_string(),
+            playtime_minutes: 30,
+            last_played_unix: 100,
+            ..Default::default()
+        };
+        let incoming = GameItem {
+            app_id: 730,
+            name: "Counter-Strike 2".to_string(),
+            playtime_minutes: 120,
+            last_played_unix: 50,
+            ..Default::default()
+        };
+        merge_game_item(&mut existing, &incoming);
+        assert_eq!(existing.name, "Counter-Strike 2");
+        assert_eq!(existing.playtime_minutes, 120);
+        assert_eq!(existing.last_played_unix, 100);
+    }
+
+    #[test]
+    fn merge_keeps_real_name_and_does_not_lower_maxima() {
+        let mut existing = GameItem {
+            app_id: 440,
+            name: "Team Fortress 2".to_string(),
+            playtime_minutes: 200,
+            last_played_unix: 500,
+            ..Default::default()
+        };
+        let incoming = GameItem {
+            app_id: 440,
+            name: "Other Name".to_string(),
+            playtime_minutes: 10,
+            last_played_unix: 20,
+            ..Default::default()
+        };
+        merge_game_item(&mut existing, &incoming);
+        assert_eq!(existing.name, "Team Fortress 2");
+        assert_eq!(existing.playtime_minutes, 200);
+        assert_eq!(existing.last_played_unix, 500);
+    }
+
+    #[test]
+    fn merge_replaces_blank_name_but_ignores_blank_incoming_name() {
+        let mut existing = GameItem {
+            app_id: 10,
+            name: "   ".to_string(),
+            playtime_minutes: 0,
+            last_played_unix: 0,
+            ..Default::default()
+        };
+        merge_game_item(
+            &mut existing,
+            &GameItem {
+                app_id: 10,
+                name: "Real".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(existing.name, "Real");
+
+        merge_game_item(
+            &mut existing,
+            &GameItem {
+                app_id: 10,
+                name: "   ".to_string(),
+                playtime_minutes: 5,
+                last_played_unix: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(existing.name, "Real");
+        assert_eq!(existing.playtime_minutes, 5);
+        assert_eq!(existing.last_played_unix, 7);
+    }
+
+    #[test]
+    fn cache_replacement_policy_protects_existing_nonempty_cache() {
+        assert!(!should_replace_cached_games(true, true));
+        assert!(should_replace_cached_games(true, false));
+        assert!(should_replace_cached_games(false, true));
+        assert!(should_replace_cached_games(false, false));
     }
 
     #[test]

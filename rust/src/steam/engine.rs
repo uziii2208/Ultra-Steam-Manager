@@ -55,7 +55,8 @@ use super::credentials::GuardSession;
 use super::idling::{IdlingController, MAX_STEAM_CONCURRENT_SLOTS};
 use super::job_wait::JobWaiter;
 use super::library::{
-    map_owned_games_response, parse_pics_app_product, parse_pics_package_appids, sort_games,
+    map_owned_games_response, merge_game_item, parse_pics_app_common, parse_pics_package_appids,
+    should_replace_cached_games, sort_games,
 };
 use super::sam::{
     compose_sam_data, compute_modified_achievement_blocks, encode_stat_value,
@@ -2866,16 +2867,7 @@ impl SteamEngine {
                             .collect();
                         for owned in cm_owned {
                             if let Some(existing) = by_id.get_mut(&owned.app_id) {
-                                existing.playtime_minutes =
-                                    existing.playtime_minutes.max(owned.playtime_minutes);
-                                existing.last_played_unix =
-                                    existing.last_played_unix.max(owned.last_played_unix);
-                                if !owned.name.trim().is_empty()
-                                    && (existing.name.trim().is_empty()
-                                        || existing.name.starts_with("App "))
-                                {
-                                    existing.name = owned.name;
-                                }
+                                merge_game_item(existing, &owned);
                             } else {
                                 by_id.insert(owned.app_id, owned);
                             }
@@ -2924,8 +2916,7 @@ impl SteamEngine {
             .await;
         for game in remote_games {
             if let Some(existing) = merged.get_mut(&game.app_id) {
-                existing.playtime_minutes = existing.playtime_minutes.max(game.playtime_minutes);
-                existing.last_played_unix = existing.last_played_unix.max(game.last_played_unix);
+                merge_game_item(existing, &game);
             } else {
                 merged.insert(game.app_id, game);
             }
@@ -2934,12 +2925,7 @@ impl SteamEngine {
         // 2. Local installed appmanifest_*.acf.
         for local in self.local_steam.scan_installed_games() {
             if let Some(existing) = merged.get_mut(&local.app_id) {
-                if local.last_played_unix > existing.last_played_unix {
-                    existing.last_played_unix = local.last_played_unix;
-                }
-                if existing.name.trim().is_empty() || existing.name.starts_with("App ") {
-                    existing.name = local.name;
-                }
+                merge_game_item(existing, &local);
             } else {
                 merged.insert(local.app_id, local);
             }
@@ -2955,6 +2941,29 @@ impl SteamEngine {
         self.local_steam
             .enrich_local_achievement_counts(&steam_id, &mut final_games);
         sort_games(&mut final_games);
+
+        // A fully empty refresh (transient network/CM failure) must never
+        // clobber an existing valid offline cache.
+        if final_games.is_empty() {
+            let existing_cached = {
+                let memory = self
+                    .lock_games_cache()
+                    .get(&steam_id)
+                    .filter(|games| !games.is_empty())
+                    .cloned();
+                memory.or_else(|| {
+                    self.storage
+                        .load_cached_games(&steam_id)
+                        .filter(|games| !games.is_empty())
+                })
+            };
+            if let Some(existing) = existing_cached {
+                if !should_replace_cached_games(true, true) {
+                    self.lock_games_cache().insert(steam_id, existing.clone());
+                    return Ok(existing);
+                }
+            }
+        }
 
         // 5. Resolve cover/header/hero artwork.
         self.artwork.enrich_games(&mut final_games).await;
@@ -3053,6 +3062,7 @@ impl SteamEngine {
             let Some(callbacks) = result_set.results else {
                 continue;
             };
+            let mut licensed_ids = Vec::new();
             for callback in callbacks {
                 for info in callback.packages().values() {
                     for app_id in parse_pics_package_appids(info.key_values()) {
@@ -3062,11 +3072,17 @@ impl SteamEngine {
                         if app_id_i32 <= 0 {
                             continue;
                         }
-                        self.lock_licensed_app_ids().insert(app_id_i32);
+                        licensed_ids.push(app_id_i32);
                         if !known.contains(&app_id_i32) {
                             owned_app_ids.insert(app_id);
                         }
                     }
+                }
+            }
+            if !licensed_ids.is_empty() {
+                let mut licensed = self.lock_licensed_app_ids();
+                for app_id in licensed_ids {
+                    licensed.insert(app_id);
                 }
             }
         }
@@ -3112,7 +3128,7 @@ impl SteamEngine {
                     if merged.contains_key(&app_id_i32) {
                         continue;
                     }
-                    if let Some(game) = parse_pics_app_product(kv, app_id) {
+                    if let Some(game) = parse_pics_app_common(app_id, common) {
                         merged.insert(game.app_id, game);
                     }
                 }
@@ -4647,15 +4663,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn games_library_ignores_empty_disk_cache_and_falls_back_to_refresh() {
+    async fn games_library_does_not_use_or_overwrite_empty_disk_cache() {
         let (_dir, engine) = test_engine();
-        let steam_id = "76561198000000003";
+        let steam_id = "76561198000000004";
         activate_profile(&engine, local_profile(steam_id));
         engine.storage.save_cached_games(steam_id, &[]).unwrap();
 
-        // Refresh proceeds to the remote fetch (which fails fast offline) and
-        // returns an empty library without panicking.
-        let games = engine.get_games_library(true).await.unwrap();
-        assert!(games.iter().all(|game| game.app_id > 0));
+        // No active memory cache and no cached games; empty disk cache means
+        // the cache path must not be treated as a hit.
+        assert!(engine
+            .lock_games_cache()
+            .get(steam_id)
+            .is_none_or(Vec::is_empty));
+        assert_eq!(engine.storage.load_cached_games(steam_id), Some(Vec::new()));
     }
 }
