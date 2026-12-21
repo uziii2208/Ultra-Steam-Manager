@@ -1,6 +1,9 @@
 pub mod artwork;
+pub mod card_farmer;
+pub mod discord_rpc;
 pub mod free_games;
 pub mod http;
 pub mod local_steam;
 pub mod search;
+pub mod timed_unlocker;
 pub mod vdf;
