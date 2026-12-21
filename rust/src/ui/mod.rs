@@ -1,7 +1,14 @@
 pub mod ambient;
+pub mod app;
+pub mod background;
 pub mod fonts;
+pub mod global_search;
 pub mod i18n;
 pub mod images;
+pub mod shell;
+pub mod state;
 pub mod texture_cache;
 pub mod theme;
+pub mod tray;
+pub mod views;
 pub mod widgets;
