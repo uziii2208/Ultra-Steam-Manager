@@ -36,6 +36,7 @@ use crate::storage::{Storage, StorageError};
 use super::credentials::GuardSession;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const ANON_LOGON_TIMEOUT: Duration = Duration::from_secs(12);
 const LOGON_TIMEOUT: Duration = Duration::from_secs(20);
 const QR_DEADLINE: Duration = Duration::from_secs(180);
 const QR_POLL_MIN: Duration = Duration::from_secs(2);
@@ -484,6 +485,68 @@ impl SteamEngine {
         }
         client.unsubscribe(connected_sub);
         client.unsubscribe(disconnected_sub);
+
+        // Steam drops a CM connection that never attempts a logon, which would
+        // break the authentication service calls a few dozen seconds into the
+        // QR flow. Keep the ephemeral connection alive with an anonymous logon.
+        let steam_user = match client.get_required_handler::<SteamUser>() {
+            Ok(steam_user) => steam_user,
+            Err(err) => {
+                cleanup_qr_ephemeral(
+                    Arc::clone(&client),
+                    &ephemeral_cancel,
+                    pump_handle.take(),
+                    Vec::new(),
+                )
+                .await;
+                return Err(EngineError::Steam(format!(
+                    "Không thể kết nối máy chủ Steam CM: {err}"
+                )));
+            }
+        };
+        let (anon_sender, anon_rx) = SharedSender::<EResult>::new();
+        let anon_sender = Arc::new(anon_sender);
+        let anon_sub = client.subscribe::<LoggedOnCallback>(Box::new(move |callback| {
+            anon_sender.send(callback.result());
+        }));
+        if let Err(err) = steam_user.log_on_anonymous() {
+            client.unsubscribe(anon_sub);
+            cleanup_qr_ephemeral(
+                Arc::clone(&client),
+                &ephemeral_cancel,
+                pump_handle.take(),
+                Vec::new(),
+            )
+            .await;
+            return Err(EngineError::Steam(format!(
+                "Không thể kết nối máy chủ Steam CM: {err}"
+            )));
+        }
+        let anon_result = match tokio::time::timeout(ANON_LOGON_TIMEOUT, anon_rx).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err(EngineError::Steam(
+                "Không thể kết nối máy chủ Steam CM: kết nối bị đóng.".to_string(),
+            )),
+            Err(_) => Err(EngineError::Timeout(
+                "Hết thời gian đăng nhập ẩn danh Steam CM.".to_string(),
+            )),
+        };
+        client.unsubscribe(anon_sub);
+        let anon_result = match anon_result {
+            Ok(EResult::OK) => Ok(()),
+            Ok(result) => Err(EngineError::Steam(anonymous_logon_failure_message(result))),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = anon_result {
+            cleanup_qr_ephemeral(
+                Arc::clone(&client),
+                &ephemeral_cancel,
+                pump_handle.take(),
+                Vec::new(),
+            )
+            .await;
+            return Err(err);
+        }
 
         let details = AuthSessionDetails {
             device_friendly_name: Some("Ultra Steam Manager".to_string()),
@@ -1646,6 +1709,10 @@ async fn wait_for_persona(
     value
 }
 
+fn anonymous_logon_failure_message(result: EResult) -> String {
+    format!("Không thể kết nối máy chủ Steam CM: {result:?}")
+}
+
 fn random_session_id() -> Result<String, EngineError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
@@ -2007,6 +2074,18 @@ mod tests {
         ));
         assert_eq!(engine.initialize_and_auto_resume().await.unwrap(), None);
         assert_eq!(engine.logout_account(None).await.unwrap(), None);
+    }
+
+    #[test]
+    fn anonymous_logon_failure_message_names_result() {
+        assert_eq!(
+            anonymous_logon_failure_message(EResult::Fail),
+            "Không thể kết nối máy chủ Steam CM: Fail"
+        );
+        assert_eq!(
+            anonymous_logon_failure_message(EResult::ServiceUnavailable),
+            "Không thể kết nối máy chủ Steam CM: ServiceUnavailable"
+        );
     }
 
     fn test_engine() -> (tempfile::TempDir, Arc<SteamEngine>) {
