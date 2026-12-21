@@ -20,6 +20,7 @@ pub type SharedState = Arc<std::sync::RwLock<Arc<AppState>>>;
 pub struct AppState {
     pub engine_ready: bool,
     pub last_error: Option<String>,
+    pub last_error_seq: u64,
     pub is_bootstrapping: bool,
     pub is_steam_installed: bool,
     pub is_steam_running: bool,
@@ -60,6 +61,7 @@ impl Default for AppState {
         Self {
             engine_ready: false,
             last_error: None,
+            last_error_seq: 0,
             is_bootstrapping: false,
             is_steam_installed: false,
             is_steam_running: false,
@@ -411,6 +413,13 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_state_default_has_zero_last_error_seq() {
+        let state = AppState::default();
+        assert!(state.last_error.is_none());
+        assert_eq!(state.last_error_seq, 0);
+    }
 
     #[test]
     fn sanitize_preferences_strips_all_secrets() {

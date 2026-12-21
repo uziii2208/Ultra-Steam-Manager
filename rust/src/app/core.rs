@@ -76,7 +76,7 @@ impl CoreHandle {
                 let mut next = (*snapshot_of(&state)).clone();
                 next.engine_ready = false;
                 next.is_bootstrapping = false;
-                next.last_error = Some(message.clone());
+                set_last_error(&mut next, message.clone());
                 *write_lock(&state) = Arc::new(next);
                 let _ = event_tx.send(Event::Toast {
                     kind: ToastKind::Error,
@@ -142,6 +142,11 @@ fn lock_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn set_last_error(state: &mut AppState, message: String) {
+    state.last_error = Some(message);
+    state.last_error_seq = state.last_error_seq.wrapping_add(1);
+}
+
 fn read_lock(shared: &SharedState) -> RwLockReadGuard<'_, Arc<AppState>> {
     shared
         .read()
@@ -174,7 +179,7 @@ fn core_thread_main(
         Err(err) => {
             let message = format!("Không thể khởi tạo tokio runtime: {err}");
             let mut next = (*snapshot_of(&state)).clone();
-            next.last_error = Some(message.clone());
+            set_last_error(&mut next, message.clone());
             next.engine_ready = false;
             next.is_bootstrapping = false;
             *write_lock(&state) = Arc::new(next);
@@ -205,7 +210,7 @@ async fn run_core(
             let mut next = (*snapshot_of(&shared)).clone();
             next.engine_ready = false;
             next.is_bootstrapping = false;
-            next.last_error = Some(message.clone());
+            set_last_error(&mut next, message.clone());
             *write_lock(&shared) = Arc::new(next);
             let _ = events.send(Event::Toast {
                 kind: ToastKind::Error,
@@ -352,6 +357,7 @@ impl Core {
         let state = AppState {
             engine_ready: true,
             last_error: None,
+            last_error_seq: 0,
             is_bootstrapping: false,
             is_steam_installed: local_steam.is_steam_installed(),
             is_steam_running: local_steam.is_steam_running(),
@@ -413,7 +419,7 @@ impl Core {
 
     fn set_error(&self, message: String) {
         self.update_state(|state| {
-            state.last_error = Some(message.clone());
+            set_last_error(state, message.clone());
         });
         self.emit(Event::StateChanged);
         self.emit(Event::Toast {
@@ -569,7 +575,10 @@ impl Core {
             state.web_api_key_set = web_api_key_set;
             state.community_cookies_set = community_cookies_set;
             state.local_accounts = local_accounts.clone();
-            state.last_error = error_clone;
+            match error_clone {
+                Some(message) => set_last_error(state, message),
+                None => state.last_error = None,
+            }
         });
         self.emit(Event::LocalAccountsLoaded(local_accounts));
         self.emit(Event::StateChanged);
@@ -608,7 +617,7 @@ impl Core {
                     core.update_state(|state| {
                         state.games_loading = false;
                         state.games_loaded_once = true;
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::Toast {
@@ -821,7 +830,7 @@ impl Core {
                         state.qr_state = Some(QrLoginState::Error {
                             message: message.clone(),
                         });
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::LoginResult(LoginResponse::Error {
@@ -891,7 +900,7 @@ impl Core {
                     }
                     QrLoginState::Error { message } => {
                         core.update_state(|state| {
-                            state.last_error = Some(message.clone());
+                            set_last_error(state, message.clone());
                         });
                         core.emit(Event::StateChanged);
                         core.toast(ToastKind::Error, message.clone());
@@ -1088,12 +1097,12 @@ impl Core {
                     self.update_state(|state| {
                         state.guard_prompt = None;
                         state.guard_pending_id = None;
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     self.emit(Event::StateChanged);
                 } else {
                     self.update_state(|state| {
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     self.emit(Event::StateChanged);
                 }
@@ -1407,7 +1416,7 @@ impl Core {
                     let message = err.to_string();
                     core.update_state(|state| {
                         state.sam_loading = false;
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::SamLoaded {
@@ -1485,7 +1494,7 @@ impl Core {
                     core.update_state(|state| {
                         state.sam_result_ok = Some(false);
                         state.sam_commit_seq = state.sam_commit_seq.wrapping_add(1);
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::SamCommitted {
@@ -1529,7 +1538,7 @@ impl Core {
                     core.update_state(|state| {
                         state.sam_result_ok = Some(false);
                         state.sam_commit_seq = state.sam_commit_seq.wrapping_add(1);
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::SamReset {
@@ -1698,7 +1707,7 @@ impl Core {
                             state.claiming_app_id = None;
                         }
                         state.claim_result_seq = state.claim_result_seq.wrapping_add(1);
-                        state.last_error = Some(message.clone());
+                        set_last_error(state, message.clone());
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::ClaimResult {
@@ -1997,6 +2006,7 @@ mod tests {
         loop {
             let snapshot = core.snapshot();
             if snapshot.engine_ready {
+                assert_eq!(snapshot.last_error_seq, 0, "fresh core error seq must be 0");
                 return;
             }
             if let Some(err) = &snapshot.last_error {
@@ -2290,6 +2300,7 @@ mod tests {
             core.snapshot().last_error.as_deref(),
             Some(first_message.as_str())
         );
+        assert_eq!(core.snapshot().last_error_seq, 1);
         // Drop any trailing events so the next assertion only sees the second
         // attempt's emissions.
         let _ = core.drain_events();
@@ -2321,8 +2332,25 @@ mod tests {
             core.snapshot().last_error.as_deref(),
             Some(second_message.as_str())
         );
+        assert_eq!(core.snapshot().last_error_seq, 2);
 
         quit_and_join(&mut core);
+    }
+
+    #[test]
+    fn set_last_error_increments_sequence_even_for_identical_messages() {
+        let mut state = AppState::default();
+        assert_eq!(state.last_error_seq, 0);
+        assert!(state.last_error.is_none());
+
+        set_last_error(&mut state, "same failure".to_string());
+        assert_eq!(state.last_error_seq, 1);
+        // Clearing emits None without advancing the sequence.
+        state.last_error = None;
+        assert_eq!(state.last_error_seq, 1);
+        set_last_error(&mut state, "same failure".to_string());
+        assert_eq!(state.last_error, Some("same failure".to_string()));
+        assert_eq!(state.last_error_seq, 2);
     }
 
     #[test]
