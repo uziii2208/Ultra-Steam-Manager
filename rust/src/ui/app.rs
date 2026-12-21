@@ -63,6 +63,7 @@ pub struct UltraApp {
     quit_sent: bool,
     quit_requested: bool,
     last_logic_pass: Option<u64>,
+    last_active_account_key: Option<String>,
 }
 
 impl UltraApp {
@@ -83,6 +84,10 @@ impl UltraApp {
         data_dir: PathBuf,
     ) -> Self {
         let snapshot = core.snapshot();
+        let initial_account_key = snapshot
+            .active_account
+            .as_ref()
+            .map(|account| account.key.clone());
         let (tray, tray_rx, tray_available) = match create_tray_icon(tray_asset_png()) {
             Ok((handle, rx)) => {
                 let ctx = cc.egui_ctx.clone();
@@ -118,10 +123,17 @@ impl UltraApp {
             quit_sent: false,
             quit_requested: false,
             last_logic_pass: None,
+            last_active_account_key: initial_account_key,
         };
         let snapshot = Arc::clone(&app.current_snapshot);
         app.sync_visual_preferences(&cc.egui_ctx, &snapshot, now);
         app
+    }
+
+    fn close_search(&mut self) {
+        self.ui_state.search_open = false;
+        self.ui_state.global_search.query.clear();
+        self.ui_state.global_search.focus_requested = false;
     }
 
     fn request_quit(&mut self) {
@@ -205,6 +217,11 @@ impl UltraApp {
         self.current_snapshot = self.core.snapshot();
         let snapshot = Arc::clone(&self.current_snapshot);
         self.sync_visual_preferences(ctx, &snapshot, now);
+        update_account_transition(
+            &mut self.last_active_account_key,
+            &snapshot,
+            &mut self.ui_state.sign_in,
+        );
         let lang = resolve_language(&snapshot.preferences.language);
 
         if let Some(rx) = &self.tray_rx {
@@ -277,10 +294,14 @@ impl UltraApp {
         if snapshot.active_account.is_some() {
             let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
             if ctx.input_mut(|input| input.consume_shortcut(&shortcut)) {
-                self.ui_state.search_open = !self.ui_state.search_open;
+                if self.ui_state.search_open {
+                    self.close_search();
+                } else {
+                    self.ui_state.search_open = true;
+                }
             }
         } else {
-            self.ui_state.search_open = false;
+            self.close_search();
             self.ui_state.sam_target = None;
         }
 
@@ -515,6 +536,23 @@ impl eframe::App for UltraApp {
     }
 }
 
+/// Reset the sign-in view once when `active_account` transitions
+/// `Some` → `None`, and remember the latest active account key.
+fn update_account_transition(
+    last_active_account_key: &mut Option<String>,
+    snapshot: &AppState,
+    sign_in: &mut crate::ui::views::sign_in::SignInState,
+) {
+    let current_key = snapshot
+        .active_account
+        .as_ref()
+        .map(|account| account.key.clone());
+    if last_active_account_key.is_some() && current_key.is_none() {
+        crate::ui::views::sign_in::reset_after_logout(sign_in);
+    }
+    *last_active_account_key = current_key;
+}
+
 /// Time until the earliest visible toast expires (saturates to zero for
 /// already-expired toasts).
 fn next_toast_repaint(toasts: &ToastStack, now: Instant) -> Option<Duration> {
@@ -630,8 +668,10 @@ fn cover_uv(viewport: Vec2, width: u32, height: u32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::AccountProfile;
     use crate::ui::ambient::{decide_repaint, AmbientDecision};
     use crate::ui::background::process_background_file;
+    use crate::ui::views::sign_in::{AuthTab, SignInState};
     use eframe::App as _;
     use image::{DynamicImage, ImageFormat, RgbaImage};
     use std::io::Cursor;
@@ -835,6 +875,43 @@ mod tests {
             super::next_toast_repaint(&toasts, now + Duration::from_secs(10)),
             None
         );
+    }
+
+    #[test]
+    fn account_transition_resets_sign_in_once_on_logout() {
+        let mut last_key = Some("key-1".to_string());
+        let mut sign_in = SignInState {
+            active_tab: AuthTab::Credentials,
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            ..SignInState::default()
+        };
+
+        // Some -> Some (including account switch) does not reset the form.
+        let switched = AppState {
+            active_account: Some(AccountProfile {
+                key: "key-2".to_string(),
+                ..AccountProfile::default()
+            }),
+            ..AppState::default()
+        };
+        update_account_transition(&mut last_key, &switched, &mut sign_in);
+        assert_eq!(last_key.as_deref(), Some("key-2"));
+        assert_eq!(sign_in.username, "alice");
+        assert_eq!(sign_in.active_tab, AuthTab::Credentials);
+
+        // Some -> None resets sign-in and updates the tracked key.
+        let logged_out = AppState::default();
+        update_account_transition(&mut last_key, &logged_out, &mut sign_in);
+        assert!(last_key.is_none());
+        assert!(sign_in.username.is_empty());
+        assert!(sign_in.password.is_empty());
+        assert_eq!(sign_in.active_tab, AuthTab::default());
+
+        // None -> None is a no-op (dirty state is not repeatedly reset).
+        sign_in.username = "typed-again".to_string();
+        update_account_transition(&mut last_key, &logged_out, &mut sign_in);
+        assert_eq!(sign_in.username, "typed-again");
     }
 
     #[test]
