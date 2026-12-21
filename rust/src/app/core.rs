@@ -489,6 +489,9 @@ impl Core {
                 let unlocker_state = self.unlocker.get_state();
                 let farmer_state = self.farmer.get_state();
                 let had_account = profile.is_some();
+                if had_account {
+                    self.invalidate_account_scoped_tasks();
+                }
                 self.update_state(|state| {
                     apply_account_change(state, profile, saved);
                     state.idling = idling;
@@ -508,6 +511,12 @@ impl Core {
     }
 
     async fn refresh_bootstrap(self: &Arc<Self>) {
+        self.update_state(|state| {
+            state.is_bootstrapping = true;
+        });
+        self.emit(Event::StateChanged);
+
+        let previous_active = self.snapshot().active_account.clone();
         let mut error = None;
         let mut active = self.engine.active_account();
         if self.auto_resume && active.is_none() {
@@ -519,6 +528,9 @@ impl Core {
                 }
                 Err(err) => error = Some(err.to_string()),
             }
+        }
+        if account_identity_changed(previous_active.as_ref(), active.as_ref()) {
+            self.invalidate_account_scoped_tasks();
         }
         let local_accounts = self.local_steam.local_account_candidates();
         let saved = self.engine.saved_accounts();
@@ -533,6 +545,7 @@ impl Core {
         let sanitized = sanitize_preferences(&real_prefs);
         let error_clone = error.clone();
         self.update_state(|state| {
+            state.is_bootstrapping = false;
             state.is_steam_installed = installed;
             state.is_steam_running = running;
             apply_account_change(state, active, saved);
@@ -560,13 +573,13 @@ impl Core {
     fn start_refresh_library(self: &Arc<Self>, refresh: bool) {
         let core = Arc::clone(self);
         let generation = self.library_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.update_state(|state| {
+            state.games_loading = true;
+        });
+        self.emit(Event::StateChanged);
         tokio::spawn(async move {
-            core.update_state(|state| {
-                state.games_loading = true;
-            });
-            core.emit(Event::StateChanged);
             let result = core.engine.get_games_library(refresh).await;
-            if core.library_generation.load(Ordering::SeqCst) != generation {
+            if !generation_matches(&core.library_generation, generation) {
                 return;
             }
             match result {
@@ -745,6 +758,18 @@ impl Core {
     }
 
     fn handle_begin_qr_login(self: &Arc<Self>) {
+        // Starting a QR flow supersedes any credentials/guard prompt and any
+        // previously displayed QR session (even if the caller did not send
+        // CancelQrLogin first).
+        if let Some(previous_id) = self.snapshot().qr_session_id.clone() {
+            let trimmed = previous_id.trim();
+            if !trimmed.is_empty() {
+                self.engine.cancel_qr_login(trimmed);
+            }
+        }
+        self.guard_generation.fetch_add(1, Ordering::SeqCst);
+        self.clear_guard_state();
+
         let token = CancellationToken::new();
         {
             let mut guard = lock_mutex(&self.qr_cancel);
@@ -761,16 +786,22 @@ impl Core {
 
         let core = Arc::clone(self);
         tokio::spawn(async move {
-            let start_result = tokio::select! {
-                _ = token.cancelled() => return,
-                result = core.engine.start_qr_login() => result,
-            };
-            if core.qr_generation.load(Ordering::SeqCst) != generation || token.is_cancelled() {
-                return;
-            }
-            let start = match start_result {
-                Ok(start) => start,
+            // Never drop `start_qr_login()`: its future owns a pump task and
+            // live CM connection that only clean up on normal return. Await
+            // it to completion; if this attempt was superseded while
+            // connecting, cancel the returned session immediately instead.
+            let start = match core.engine.start_qr_login().await {
+                Ok(start) => {
+                    if qr_result_is_stale(&core.qr_generation, generation, &token) {
+                        core.engine.cancel_qr_login(&start.session_id);
+                        return;
+                    }
+                    start
+                }
                 Err(err) => {
+                    if qr_result_is_stale(&core.qr_generation, generation, &token) {
+                        return;
+                    }
                     let message = err.to_string();
                     core.update_state(|state| {
                         state.qr_session_id = None;
@@ -802,7 +833,7 @@ impl Core {
                     _ = token.cancelled() => break,
                     _ = tokio::time::sleep(QR_POLL_INTERVAL) => {}
                 }
-                if core.qr_generation.load(Ordering::SeqCst) != generation || token.is_cancelled() {
+                if qr_result_is_stale(&core.qr_generation, generation, &token) {
                     break;
                 }
                 let status = core.engine.qr_status(&session_id);
@@ -828,6 +859,7 @@ impl Core {
                         let unlocker_state = core.unlocker.get_state();
                         let farmer_state = core.farmer.get_state();
                         let account_for_event = account.clone();
+                        core.invalidate_account_scoped_tasks();
                         core.update_state(|state| {
                             apply_account_change(state, Some(account), saved);
                             state.idling = idling;
@@ -859,17 +891,24 @@ impl Core {
         });
     }
 
-    fn handle_cancel_qr_login(&self, session_id: &str) {
-        let trimmed = session_id.trim();
-        if !trimmed.is_empty() {
-            self.engine.cancel_qr_login(trimmed);
+    fn qr_begin_in_flight(&self) -> bool {
+        let state = self.snapshot();
+        if state.qr_session_id.is_some() || state.qr_state.is_some() {
+            return false;
         }
+        let guard = lock_mutex(&self.qr_cancel);
+        guard.as_ref().is_some_and(|token| !token.is_cancelled())
+    }
+
+    fn invalidate_qr_login(&self) {
         let current = self.snapshot();
-        let should_clear = trimmed.is_empty()
-            || current.qr_session_id.is_none()
-            || current.qr_session_id.as_deref() == Some(trimmed);
-        if !should_clear {
-            return;
+        let current_id = current
+            .qr_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = current_id {
+            self.engine.cancel_qr_login(id);
         }
         self.qr_generation.fetch_add(1, Ordering::SeqCst);
         {
@@ -878,11 +917,48 @@ impl Core {
                 token.cancel();
             }
         }
-        self.update_state(|state| {
-            state.qr_session_id = None;
-            state.qr_state = None;
-        });
-        self.emit(Event::StateChanged);
+        if current.qr_session_id.is_some() || current.qr_state.is_some() {
+            self.update_state(|state| {
+                state.qr_session_id = None;
+                state.qr_state = None;
+            });
+            self.emit(Event::StateChanged);
+        }
+    }
+
+    fn handle_cancel_qr_login(&self, session_id: &str) {
+        let trimmed = session_id.trim();
+        let current = self.snapshot();
+        let current_id = current
+            .qr_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if !should_cancel_qr_session(trimmed, current_id, self.qr_begin_in_flight()) {
+            return;
+        }
+        let engine_session = if trimmed.is_empty() {
+            current_id
+        } else {
+            Some(trimmed)
+        };
+        if let Some(id) = engine_session {
+            self.engine.cancel_qr_login(id);
+        }
+        self.qr_generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = lock_mutex(&self.qr_cancel);
+            if let Some(token) = guard.take() {
+                token.cancel();
+            }
+        }
+        if current.qr_session_id.is_some() || current.qr_state.is_some() {
+            self.update_state(|state| {
+                state.qr_session_id = None;
+                state.qr_state = None;
+            });
+            self.emit(Event::StateChanged);
+        }
     }
 
     fn clear_guard_state(&self) {
@@ -898,6 +974,7 @@ impl Core {
     }
 
     fn handle_login_credentials(self: &Arc<Self>, username: String, password: String) {
+        self.invalidate_qr_login();
         let generation = self.guard_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.clear_guard_state();
         let core = Arc::clone(self);
@@ -953,6 +1030,7 @@ impl Core {
                 let unlocker_state = self.unlocker.get_state();
                 let farmer_state = self.farmer.get_state();
                 let account_for_event = account.clone();
+                self.invalidate_account_scoped_tasks();
                 self.update_state(|state| {
                     apply_account_change(state, Some(account), saved);
                     state.guard_prompt = None;
@@ -1023,9 +1101,15 @@ impl Core {
         self.emit(Event::StateChanged);
     }
 
+    fn invalidate_account_scoped_tasks(&self) {
+        invalidate_generations(&self.library_generation, &self.sam_generation);
+    }
+
     fn prepare_for_account_change(&self) {
         self.guard_generation.fetch_add(1, Ordering::SeqCst);
         self.clear_guard_state();
+        self.invalidate_qr_login();
+        self.invalidate_account_scoped_tasks();
     }
 
     fn on_account_authenticated(self: &Arc<Self>, profile: AccountProfile) {
@@ -1033,6 +1117,7 @@ impl Core {
         let idling = self.engine.get_idling_status();
         let unlocker_state = self.unlocker.get_state();
         let farmer_state = self.farmer.get_state();
+        self.invalidate_account_scoped_tasks();
         self.update_state(|state| {
             apply_account_change(state, Some(profile), saved);
             state.idling = idling;
@@ -1090,6 +1175,7 @@ impl Core {
         let unlocker_state = self.unlocker.get_state();
         let farmer_state = self.farmer.get_state();
         let has_account = profile.is_some();
+        self.invalidate_account_scoped_tasks();
         self.update_state(|state| {
             apply_account_change(state, profile, saved);
             state.idling = idling;
@@ -1231,6 +1317,7 @@ impl Core {
     }
 
     fn handle_pin_discord(&self, app_id: Option<i32>) {
+        let app_id = app_id.filter(|id| *id > 0);
         let old = self.storage.get_preferences();
         let lang = old.language.clone();
         let resolved_name = app_id.map(|id| self.resolve_game_name(id));
@@ -1281,7 +1368,7 @@ impl Core {
         self.emit(Event::StateChanged);
         tokio::spawn(async move {
             let result = core.engine.get_sam_data(app_id).await;
-            if core.sam_generation.load(Ordering::SeqCst) != generation {
+            if !generation_matches(&core.sam_generation, generation) {
                 return;
             }
             match result {
@@ -1637,7 +1724,11 @@ impl Core {
                     .await
                     .ok_or_else(|| "Không tìm thấy ảnh cho trò chơi này.".to_string())?;
                 let bytes = match resolved {
-                    ArtResolved::LocalFile(path) => read_local_image_bounded(&path)?,
+                    ArtResolved::LocalFile(path) => {
+                        tokio::task::spawn_blocking(move || read_local_image_bounded(&path))
+                            .await
+                            .map_err(|_| "Không thể đọc tệp ảnh cục bộ.".to_string())??
+                    }
                     ArtResolved::Url(url) => fetch_image_bytes(&url, MAX_IMAGE_BYTES).await?,
                 };
                 decode_resized_rgba(&bytes, max_size)
@@ -1664,8 +1755,29 @@ impl Core {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-        if spawn_result.is_err() {
-            self.set_error("Không thể mở liên kết bằng trình duyệt.".to_string());
+        match spawn_result {
+            Ok(child) => {
+                let child_slot = Arc::new(StdMutex::new(Some(child)));
+                let thread_slot = Arc::clone(&child_slot);
+                let thread_result = std::thread::Builder::new()
+                    .name("usm-open-url".to_string())
+                    .spawn(move || {
+                        let child = lock_mutex(&thread_slot).take();
+                        if let Some(mut child) = child {
+                            let _ = child.wait();
+                        }
+                    });
+                if thread_result.is_err() {
+                    let child = lock_mutex(&child_slot).take();
+                    if let Some(mut child) = child {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+            Err(_) => {
+                self.set_error("Không thể mở liên kết bằng trình duyệt.".to_string());
+            }
         }
     }
 
@@ -1685,6 +1797,44 @@ impl Core {
     }
 }
 
+fn generation_matches(counter: &AtomicU64, expected: u64) -> bool {
+    counter.load(Ordering::SeqCst) == expected
+}
+
+fn invalidate_generations(library: &AtomicU64, sam: &AtomicU64) {
+    library.fetch_add(1, Ordering::SeqCst);
+    sam.fetch_add(1, Ordering::SeqCst);
+}
+
+fn qr_result_is_stale(
+    qr_generation: &AtomicU64,
+    expected_generation: u64,
+    token: &CancellationToken,
+) -> bool {
+    !generation_matches(qr_generation, expected_generation) || token.is_cancelled()
+}
+
+fn should_cancel_qr_session(
+    requested_session_id: &str,
+    current_session_id: Option<&str>,
+    begin_in_flight: bool,
+) -> bool {
+    let requested = requested_session_id.trim();
+    if requested.is_empty() {
+        !begin_in_flight
+    } else {
+        current_session_id.map(str::trim) == Some(requested)
+    }
+}
+
+fn account_identity_changed(old: Option<&AccountProfile>, new: Option<&AccountProfile>) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => !old.key.eq_ignore_ascii_case(&new.key),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 fn read_local_image_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let metadata =
         std::fs::metadata(path).map_err(|_| "Không thể đọc tệp ảnh cục bộ.".to_string())?;
@@ -1699,11 +1849,7 @@ fn apply_account_change(
     new_active: Option<AccountProfile>,
     saved_accounts: Vec<AccountProfile>,
 ) {
-    let changed = match (&state.active_account, &new_active) {
-        (Some(old), Some(new)) => !old.key.eq_ignore_ascii_case(&new.key),
-        (None, None) => false,
-        _ => true,
-    };
+    let changed = account_identity_changed(state.active_account.as_ref(), new_active.as_ref());
     state.active_account = new_active;
     state.saved_accounts = saved_accounts;
     if changed {
@@ -1811,11 +1957,12 @@ fn sam_committed_text(lang: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::AppPreferences;
+    use crate::models::{AccountProfile, AppPreferences};
     use crate::steam::engine::LoginResponse;
     use crate::ui::images::url_hash;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+    use tokio_util::sync::CancellationToken;
 
     fn spawn_test_core(dir: &tempfile::TempDir) -> CoreHandle {
         CoreHandle::spawn(CoreConfig {
@@ -2216,5 +2363,109 @@ mod tests {
         let prefs = AppPreferences::default();
         assert_eq!(prefs.language, "vi-VN");
         assert_eq!(prefs.ambient_fps, 30);
+    }
+
+    #[test]
+    fn stale_library_and_sam_results_are_dropped_after_account_invalidation() {
+        let library = AtomicU64::new(0);
+        let sam = AtomicU64::new(0);
+        let library_task = library.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let sam_task = sam.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        assert!(generation_matches(&library, library_task));
+        assert!(generation_matches(&sam, sam_task));
+
+        // Logout/switch/account replacement invalidates both account-scoped
+        // generations before apply_account_change clears visible data.
+        invalidate_generations(&library, &sam);
+        assert!(!generation_matches(&library, library_task));
+        assert!(!generation_matches(&sam, sam_task));
+
+        // Results from the new account's tasks still apply.
+        let next_library = library.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let next_sam = sam.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        assert!(generation_matches(&library, next_library));
+        assert!(generation_matches(&sam, next_sam));
+        assert!(!generation_matches(&library, library_task));
+        assert!(!generation_matches(&sam, sam_task));
+    }
+
+    #[test]
+    fn stale_qr_start_and_poll_results_are_detected() {
+        let generation = AtomicU64::new(1);
+        let token = CancellationToken::new();
+        assert!(!qr_result_is_stale(&generation, 1, &token));
+
+        // Cancelled while start_qr_login() is still connecting.
+        token.cancel();
+        assert!(qr_result_is_stale(&generation, 1, &token));
+
+        // Superseded by a newer BeginQrLogin generation.
+        let fresh_token = CancellationToken::new();
+        assert!(qr_result_is_stale(&generation, 0, &fresh_token));
+        assert!(!qr_result_is_stale(&generation, 1, &fresh_token));
+    }
+
+    #[test]
+    fn stale_cancel_qr_for_old_session_is_ignored() {
+        // Matching session id always cancels.
+        assert!(should_cancel_qr_session("sid-1", Some("sid-1"), false));
+        // Late cancel for an old session must not affect a new session.
+        assert!(!should_cancel_qr_session("sid-old", Some("sid-2"), false));
+        // Empty cancel must not kill a new begin that is still connecting.
+        assert!(!should_cancel_qr_session("sid-old", None, true));
+        assert!(!should_cancel_qr_session("", None, true));
+        // Empty cancel works when no new begin is in flight.
+        assert!(should_cancel_qr_session("", Some("sid-1"), false));
+        assert!(should_cancel_qr_session("", None, false));
+    }
+
+    #[test]
+    fn account_identity_change_compares_keys_case_insensitively() {
+        let old = AccountProfile {
+            key: "steam:1".to_string(),
+            ..AccountProfile::default()
+        };
+        let same = AccountProfile {
+            key: "STEAM:1".to_string(),
+            ..AccountProfile::default()
+        };
+        let new = AccountProfile {
+            key: "steam:2".to_string(),
+            ..AccountProfile::default()
+        };
+        assert!(!account_identity_changed(Some(&old), Some(&same)));
+        assert!(account_identity_changed(Some(&old), Some(&new)));
+        assert!(account_identity_changed(Some(&old), None));
+        assert!(account_identity_changed(None, Some(&new)));
+        assert!(!account_identity_changed(None, None));
+    }
+
+    #[test]
+    fn core_pin_discord_normalizes_non_positive_app_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = spawn_ready_core(&dir);
+
+        core.send(Command::PinDiscord { app_id: Some(5) });
+        wait_state(&core, Duration::from_secs(1), |state| {
+            state.preferences.discord_rpc_enabled
+                && state.preferences.discord_rpc_mode == "custom"
+                && state.preferences.discord_rpc_custom_app_id == Some(5)
+        });
+
+        for invalid in [Some(0), Some(-7)] {
+            core.send(Command::PinDiscord { app_id: invalid });
+            wait_state(&core, Duration::from_secs(1), |state| {
+                state.preferences.discord_rpc_mode == "auto"
+                    && state.preferences.discord_rpc_custom_app_id.is_none()
+            });
+            // Re-pin so each invalid value is independently cleared.
+            core.send(Command::PinDiscord { app_id: Some(9) });
+            wait_state(&core, Duration::from_secs(1), |state| {
+                state.preferences.discord_rpc_mode == "custom"
+                    && state.preferences.discord_rpc_custom_app_id == Some(9)
+            });
+        }
+
+        quit_and_join(&mut core);
     }
 }
