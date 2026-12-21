@@ -24,6 +24,30 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const OVERLAY_SOURCE: &str = "farmer";
 const READY_PLAYTIME_HOURS: f64 = 2.0;
 const MAX_BATCH_IDLE_GAMES: usize = 24;
+const START_SCRAPE_FAILED_MESSAGE: &str =
+    "Không thể tải danh sách huy hiệu từ Steam Community. Vui lòng kiểm tra kết nối mạng và cookie.";
+
+#[derive(Debug, Clone, PartialEq)]
+enum ScrapeOutcome {
+    Completed(Vec<FarmerQueuedGame>),
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrapePageAction {
+    Continue,
+    Completed,
+    Aborted,
+}
+
+#[derive(Debug, PartialEq)]
+enum LoopScrapeDecision {
+    Aborted,
+    Completed {
+        keep_running: bool,
+        apps_to_idle: Vec<i32>,
+    },
+}
 
 /// Background task handle that aborts its task when dropped.
 struct AbortOnDrop {
@@ -152,20 +176,12 @@ impl CardFarmer {
             return state.clone();
         }
 
-        let discovered = self.scrape_badges_with_drops(&prefs).await;
+        let outcome = self.scrape_badges_with_drops(&prefs).await;
+        let has_cookies_now = has_valid_cookies(&self.storage.get_preferences());
 
         let mut state = lock_or_recover(&self.state);
         let mut initial = lock_or_recover(&self.initial_drops);
-        state.has_community_cookies = true;
-        if state.is_running {
-            reconcile_running_state(&mut state, &mut initial, &discovered);
-        } else {
-            for game in &discovered {
-                initial.entry(game.app_id).or_insert(game.drops_remaining);
-            }
-            state.active_games.clear();
-            state.queued_games = discovered;
-        }
+        apply_scan_outcome(&mut state, &mut initial, outcome, has_cookies_now);
         state.clone()
     }
 
@@ -183,7 +199,7 @@ impl CardFarmer {
             ));
         }
 
-        let discovered = self.scrape_badges_with_drops(&prefs).await;
+        let discovered = start_scrape_result(self.scrape_badges_with_drops(&prefs).await)?;
 
         let token = CancellationToken::new();
         {
@@ -201,51 +217,121 @@ impl CardFarmer {
         let apps_to_idle = {
             let mut state = lock_or_recover(&self.state);
             let mut initial = lock_or_recover(&self.initial_drops);
-            initial.clear();
-            for game in &discovered {
-                initial.insert(game.app_id, game.drops_remaining);
-            }
-            state.has_community_cookies = true;
-            state.completed_games.clear();
-            state.cards_dropped_this_session = 0;
-            if discovered.is_empty() {
-                state.is_running = false;
-                state.active_games.clear();
-                state.queued_games.clear();
-                state.next_check_at_ms = None;
-                Vec::new()
+            if token.is_cancelled() {
+                None
             } else {
-                let now = now_unix_millis();
-                state.is_running = true;
-                state.started_at_ms = now;
-                state.next_check_at_ms = Some(now + RECHECK_INTERVAL_MS);
-                let (active, queued) = partition_active_queued(&discovered, &initial);
-                state.active_games = active;
-                state.queued_games = queued;
-                state.active_games.iter().map(|game| game.app_id).collect()
+                initial.clear();
+                for game in &discovered {
+                    initial.insert(game.app_id, game.drops_remaining);
+                }
+                state.has_community_cookies = true;
+                state.completed_games.clear();
+                state.cards_dropped_this_session = 0;
+                if discovered.is_empty() {
+                    state.is_running = false;
+                    state.active_games.clear();
+                    state.queued_games.clear();
+                    state.next_check_at_ms = None;
+                    Some(Vec::new())
+                } else {
+                    let now = now_unix_millis();
+                    state.is_running = true;
+                    state.started_at_ms = now;
+                    state.next_check_at_ms = Some(now + RECHECK_INTERVAL_MS);
+                    let (active, queued) = partition_active_queued(&discovered, &initial);
+                    state.active_games = active;
+                    state.queued_games = queued;
+                    Some(state.active_games.iter().map(|game| game.app_id).collect())
+                }
             }
         };
+        let Some(apps_to_idle) = apps_to_idle else {
+            if self.rollback_cancelled_start() {
+                self.engine
+                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                    .await;
+            }
+            return Ok(self.get_state());
+        };
+
+        if apps_to_idle.is_empty() {
+            if token.is_cancelled() {
+                if self.rollback_cancelled_start() {
+                    self.engine
+                        .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                        .await;
+                }
+            } else {
+                self.engine
+                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                    .await;
+            }
+            return Ok(self.get_state());
+        }
+
+        if token.is_cancelled() {
+            if self.rollback_cancelled_start() {
+                self.engine
+                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                    .await;
+            }
+            return Ok(self.get_state());
+        }
 
         self.engine
             .set_overlay_idling_apps(OVERLAY_SOURCE, &apps_to_idle)
             .await;
 
-        if !apps_to_idle.is_empty() && !token.is_cancelled() {
-            let farmer = Arc::clone(self);
-            let loop_token = token.clone();
-            let handle = tokio::spawn(async move {
-                farmer.run_loop(loop_token).await;
-            });
+        if token.is_cancelled() {
+            if self.rollback_cancelled_start() {
+                self.engine
+                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                    .await;
+            }
+            return Ok(self.get_state());
+        }
+
+        let farmer = Arc::clone(self);
+        let loop_token = token.clone();
+        let handle = tokio::spawn(async move {
+            farmer.run_loop(loop_token).await;
+        });
+        let cancelled_task = {
             let mut task = lock_or_recover(&self.task);
             if token.is_cancelled() {
-                let mut handle = AbortOnDrop::new(handle);
-                handle.abort();
+                Some(AbortOnDrop::new(handle))
             } else {
                 *task = Some(AbortOnDrop::new(handle));
+                None
+            }
+        };
+        if let Some(cancelled_task) = cancelled_task {
+            cancelled_task.abort_and_join().await;
+            if self.rollback_cancelled_start() {
+                self.engine
+                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                    .await;
             }
         }
 
         Ok(self.get_state())
+    }
+
+    fn rollback_cancelled_start(&self) -> bool {
+        let safe_to_rollback = {
+            let cts = lock_or_recover(&self.cts);
+            match cts.as_ref() {
+                None => true,
+                Some(token) => token.is_cancelled(),
+            }
+        };
+        if !safe_to_rollback {
+            return false;
+        }
+        let mut state = lock_or_recover(&self.state);
+        state.is_running = false;
+        state.next_check_at_ms = None;
+        true
     }
 
     pub async fn stop(&self) -> CardFarmerState {
@@ -313,24 +399,28 @@ impl CardFarmer {
                 break;
             }
 
-            let discovered = self.scrape_badges_with_drops(&prefs).await;
+            let outcome = self.scrape_badges_with_drops(&prefs).await;
             if ct.is_cancelled() {
                 break;
             }
-            let (keep_running, apps_to_idle) = {
+            let decision = {
                 let mut state = lock_or_recover(&self.state);
                 let mut initial = lock_or_recover(&self.initial_drops);
-                reconcile_running_state(&mut state, &mut initial, &discovered);
-                let keep_running = state.is_running;
-                let apps_to_idle: Vec<i32> =
-                    state.active_games.iter().map(|game| game.app_id).collect();
-                (keep_running, apps_to_idle)
+                apply_loop_scrape_outcome(&mut state, &mut initial, outcome)
             };
-            self.engine
-                .set_overlay_idling_apps(OVERLAY_SOURCE, &apps_to_idle)
-                .await;
-            if !keep_running {
-                break;
+            match decision {
+                LoopScrapeDecision::Aborted => continue,
+                LoopScrapeDecision::Completed {
+                    keep_running,
+                    apps_to_idle,
+                } => {
+                    self.engine
+                        .set_overlay_idling_apps(OVERLAY_SOURCE, &apps_to_idle)
+                        .await;
+                    if !keep_running {
+                        break;
+                    }
+                }
             }
         }
 
@@ -344,34 +434,123 @@ impl CardFarmer {
         }
     }
 
-    async fn scrape_badges_with_drops(&self, prefs: &AppPreferences) -> Vec<FarmerQueuedGame> {
+    async fn scrape_badges_with_drops(&self, prefs: &AppPreferences) -> ScrapeOutcome {
         let Some(cookie_header) = build_cookie_header(prefs) else {
-            return Vec::new();
+            return ScrapeOutcome::Aborted;
         };
         let mut results_by_app: HashMap<i32, FarmerQueuedGame> = HashMap::new();
+        let known_name = |app_id: i32| self.engine.get_known_game_name(app_id);
         for page in 1..=MAX_SCRAPE_PAGES {
             let url = badge_page_url(page);
-            let html = match self
+            let page_result = self
                 .http
                 .get_text_with_cookie(&url, &cookie_header, SCRAPE_TIMEOUT)
-                .await
-            {
-                Ok(html) => html,
-                Err(_) => break,
+                .await;
+            let html = match &page_result {
+                Ok(html) => Some(html.as_str()),
+                Err(_) => None,
             };
-            if should_stop_scrape(&html) {
-                break;
-            }
-            for game in parse_badges_html(&html, |app_id| self.engine.get_known_game_name(app_id)) {
-                results_by_app.insert(game.app_id, game);
-            }
-            if !has_next_badge_page(&html, page + 1) {
-                break;
+            match apply_scrape_page(page, html, &mut results_by_app, &known_name) {
+                ScrapePageAction::Continue => {}
+                ScrapePageAction::Completed => return finish_scrape(results_by_app),
+                ScrapePageAction::Aborted => return ScrapeOutcome::Aborted,
             }
         }
-        let mut games: Vec<FarmerQueuedGame> = results_by_app.into_values().collect();
-        sort_farmer_games(&mut games);
-        games
+        finish_scrape(results_by_app)
+    }
+}
+
+fn apply_scrape_page(
+    page: usize,
+    html: Option<&str>,
+    results_by_app: &mut HashMap<i32, FarmerQueuedGame>,
+    known_name: &impl Fn(i32) -> String,
+) -> ScrapePageAction {
+    let Some(html) = html else {
+        return ScrapePageAction::Aborted;
+    };
+    if should_stop_scrape(html) {
+        return ScrapePageAction::Aborted;
+    }
+    for game in parse_badges_html(html, known_name) {
+        results_by_app.insert(game.app_id, game);
+    }
+    if page >= MAX_SCRAPE_PAGES || !has_next_badge_page(html, page + 1) {
+        ScrapePageAction::Completed
+    } else {
+        ScrapePageAction::Continue
+    }
+}
+
+fn finish_scrape(results_by_app: HashMap<i32, FarmerQueuedGame>) -> ScrapeOutcome {
+    let mut games: Vec<FarmerQueuedGame> = results_by_app.into_values().collect();
+    sort_farmer_games(&mut games);
+    ScrapeOutcome::Completed(games)
+}
+
+#[cfg(test)]
+fn collect_scraped_pages<'a>(
+    pages: impl IntoIterator<Item = Option<&'a str>>,
+    known_name: impl Fn(i32) -> String,
+) -> ScrapeOutcome {
+    let mut results_by_app = HashMap::new();
+    for (index, page_html) in pages.into_iter().enumerate() {
+        let page = index + 1;
+        match apply_scrape_page(page, page_html, &mut results_by_app, &known_name) {
+            ScrapePageAction::Continue => {}
+            ScrapePageAction::Completed => return finish_scrape(results_by_app),
+            ScrapePageAction::Aborted => return ScrapeOutcome::Aborted,
+        }
+    }
+    finish_scrape(results_by_app)
+}
+
+fn apply_scan_outcome(
+    state: &mut CardFarmerState,
+    initial: &mut HashMap<i32, i32>,
+    outcome: ScrapeOutcome,
+    has_community_cookies: bool,
+) {
+    match outcome {
+        ScrapeOutcome::Aborted => {
+            state.has_community_cookies = has_community_cookies;
+        }
+        ScrapeOutcome::Completed(discovered) => {
+            state.has_community_cookies = true;
+            if state.is_running {
+                reconcile_running_state(state, initial, &discovered);
+            } else {
+                for game in &discovered {
+                    initial.entry(game.app_id).or_insert(game.drops_remaining);
+                }
+                state.active_games.clear();
+                state.queued_games = discovered;
+            }
+        }
+    }
+}
+
+fn apply_loop_scrape_outcome(
+    state: &mut CardFarmerState,
+    initial: &mut HashMap<i32, i32>,
+    outcome: ScrapeOutcome,
+) -> LoopScrapeDecision {
+    match outcome {
+        ScrapeOutcome::Aborted => LoopScrapeDecision::Aborted,
+        ScrapeOutcome::Completed(discovered) => {
+            reconcile_running_state(state, initial, &discovered);
+            LoopScrapeDecision::Completed {
+                keep_running: state.is_running,
+                apps_to_idle: state.active_games.iter().map(|game| game.app_id).collect(),
+            }
+        }
+    }
+}
+
+fn start_scrape_result(outcome: ScrapeOutcome) -> Result<Vec<FarmerQueuedGame>, EngineError> {
+    match outcome {
+        ScrapeOutcome::Completed(games) => Ok(games),
+        ScrapeOutcome::Aborted => Err(EngineError::Steam(START_SCRAPE_FAILED_MESSAGE.to_string())),
     }
 }
 
@@ -658,8 +837,32 @@ mod tests {
     use crate::steam::engine::SteamEngine;
     use crate::storage::Storage;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+
+    fn spawn_test_loop(h: &TestHarness) -> (CancellationToken, Arc<AtomicBool>) {
+        let token = CancellationToken::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let farmer = Arc::clone(&h.farmer);
+        let loop_token = token.clone();
+        let handle = tokio::spawn(async move {
+            let _flag = flag;
+            farmer.run_loop(loop_token).await;
+        });
+        *lock_or_recover(&h.farmer.cts) = Some(token.clone());
+        *lock_or_recover(&h.farmer.task) = Some(AbortOnDrop::new(handle));
+        (token, dropped)
+    }
 
     struct TestHarness {
         _dir: tempfile::TempDir,
@@ -1140,7 +1343,16 @@ mod tests {
         h.engine.set_overlay_idling_apps("farmer", &[7]).await;
         assert_eq!(h.engine.get_idling_status().active_app_ids, vec![7]);
 
+        let (token, dropped) = spawn_test_loop(&h);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!dropped.load(AtomicOrdering::SeqCst));
+        assert_ne!(lock_or_recover(&h.farmer.state).next_check_at_ms, Some(123));
+
         let state = h.farmer.stop().await;
+        assert!(token.is_cancelled());
+        assert!(dropped.load(AtomicOrdering::SeqCst));
+        assert!(lock_or_recover(&h.farmer.cts).is_none());
+        assert!(lock_or_recover(&h.farmer.task).is_none());
         assert!(!state.is_running);
         assert_eq!(state.next_check_at_ms, None);
         assert!(state.active_games.is_empty());
@@ -1179,7 +1391,14 @@ mod tests {
         h.engine.set_overlay_idling_apps("farmer", &[11]).await;
         assert_eq!(h.engine.get_idling_status().active_app_ids, vec![11]);
 
+        let (token, dropped) = spawn_test_loop(&h);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!dropped.load(AtomicOrdering::SeqCst));
+        assert_ne!(lock_or_recover(&h.farmer.state).next_check_at_ms, Some(555));
+
         h.farmer.shutdown().await;
+        assert!(token.is_cancelled());
+        assert!(dropped.load(AtomicOrdering::SeqCst));
         let state = h.farmer.get_state();
         assert!(!state.is_running);
         assert_eq!(state.next_check_at_ms, None);
@@ -1232,5 +1451,282 @@ mod tests {
         assert!(has_next_badge_page("<a href='?P=3'>Next</a>", 3));
         assert!(!has_next_badge_page("<a href='?p=3'>Next</a>", 2));
         assert!(!has_next_badge_page("no pagination", 2));
+    }
+
+    #[test]
+    fn apply_scrape_page_distinguishes_continue_completed_and_aborted() {
+        let known = |app_id: i32| format!("Known {app_id}");
+        let row = r#"<div class="badge_row "><div class="badge_title">Alpha</div><span>2 card drops remaining</span><div>1.5 hrs on record</div><a href="/gamecards/10">x</a></div>"#;
+
+        let mut results = HashMap::new();
+        assert_eq!(
+            apply_scrape_page(1, None, &mut results, &known),
+            ScrapePageAction::Aborted
+        );
+        assert_eq!(
+            apply_scrape_page(1, Some("   "), &mut results, &known),
+            ScrapePageAction::Aborted
+        );
+        assert_eq!(
+            apply_scrape_page(
+                1,
+                Some("<form id=\"loginForm\"></form>"),
+                &mut results,
+                &known
+            ),
+            ScrapePageAction::Aborted
+        );
+        assert!(results.is_empty());
+
+        let page_with_next = format!("{row}<a href=\"?l=english&p=2\">2</a>");
+        assert_eq!(
+            apply_scrape_page(1, Some(&page_with_next), &mut results, &known),
+            ScrapePageAction::Continue
+        );
+        assert_eq!(results.get(&10).unwrap().drops_remaining, 2);
+        assert_eq!(results.get(&10).unwrap().playtime_hours, 1.5);
+
+        let page_without_next = format!("{row}<span>end</span>");
+        assert_eq!(
+            apply_scrape_page(2, Some(&page_without_next), &mut results, &known),
+            ScrapePageAction::Completed
+        );
+
+        let page_five_with_marker = format!("{row}<a href=\"?p=6\">6</a>");
+        assert_eq!(
+            apply_scrape_page(5, Some(&page_five_with_marker), &mut results, &known),
+            ScrapePageAction::Completed
+        );
+    }
+
+    #[test]
+    fn collect_scraped_pages_discards_partial_on_abort_and_merges_completed() {
+        let page1 = r#"<div class="badge_row "><div class="badge_title">One</div><span>2 card drops remaining</span><a href="/gamecards/1">x</a></div><a href="?p=2">2</a>"#;
+        let page2 = r#"<div class="badge_row "><div class="badge_title">Two</div><span>1 card drop remaining</span><a href="/gamecards/2">x</a></div>"#;
+
+        let completed = collect_scraped_pages([Some(page1), Some(page2)], |app_id| {
+            format!("Known {app_id}")
+        });
+        match completed {
+            ScrapeOutcome::Completed(games) => {
+                assert_eq!(
+                    games.iter().map(|g| g.app_id).collect::<Vec<_>>(),
+                    vec![2, 1]
+                );
+                assert_eq!(games[0].name, "Two");
+                assert_eq!(games[1].name, "One");
+            }
+            other => panic!("expected completed scraped pages, got {other:?}"),
+        }
+
+        let aborted =
+            collect_scraped_pages([Some(page1), None], |app_id| format!("Known {app_id}"));
+        assert_eq!(aborted, ScrapeOutcome::Aborted);
+
+        let aborted_login = collect_scraped_pages(
+            [
+                Some(page1),
+                Some("<html><form id=\"loginForm\"></form></html>"),
+            ],
+            |app_id| format!("Known {app_id}"),
+        );
+        assert_eq!(aborted_login, ScrapeOutcome::Aborted);
+    }
+
+    #[test]
+    fn scan_aborted_outcome_preserves_running_state_and_initial_drops() {
+        let before = CardFarmerState {
+            is_running: true,
+            started_at_ms: 77,
+            has_community_cookies: true,
+            active_games: vec![active(1, "Alpha", 3, 5, 2.5)],
+            queued_games: vec![queued(2, "Beta", 2, 0.5)],
+            completed_games: vec![QueuedGameRef {
+                app_id: 9,
+                name: "Old".into(),
+            }],
+            cards_dropped_this_session: 4,
+            next_check_at_ms: Some(999),
+        };
+        let mut state = before.clone();
+        let mut initial = HashMap::from([(1, 5), (2, 2)]);
+        let initial_before = initial.clone();
+
+        apply_scan_outcome(&mut state, &mut initial, ScrapeOutcome::Aborted, false);
+
+        let mut expected = before.clone();
+        expected.has_community_cookies = false;
+        assert_eq!(state, expected);
+        assert_eq!(initial, initial_before);
+
+        apply_scan_outcome(&mut state, &mut initial, ScrapeOutcome::Aborted, true);
+        assert!(state.has_community_cookies);
+        assert_eq!(state.active_games, before.active_games);
+        assert_eq!(state.queued_games, before.queued_games);
+        assert_eq!(state.completed_games, before.completed_games);
+        assert_eq!(
+            state.cards_dropped_this_session,
+            before.cards_dropped_this_session
+        );
+        assert_eq!(state.is_running, before.is_running);
+        assert_eq!(state.next_check_at_ms, before.next_check_at_ms);
+        assert_eq!(state.started_at_ms, before.started_at_ms);
+        assert_eq!(initial, initial_before);
+    }
+
+    #[test]
+    fn scan_completed_outcome_updates_queued_and_initial_drops() {
+        let mut state = CardFarmerState {
+            is_running: false,
+            has_community_cookies: false,
+            active_games: vec![active(1, "Stale", 1, 1, 2.5)],
+            queued_games: vec![queued(1, "Old", 5, 0.5)],
+            ..Default::default()
+        };
+        let mut initial = HashMap::from([(2, 9)]);
+        let fresh = vec![queued(2, "New", 3, 0.5), queued(3, "Third", 1, 1.0)];
+
+        apply_scan_outcome(
+            &mut state,
+            &mut initial,
+            ScrapeOutcome::Completed(fresh.clone()),
+            false,
+        );
+
+        assert!(state.has_community_cookies);
+        assert!(!state.is_running);
+        assert!(state.active_games.is_empty());
+        assert_eq!(state.queued_games, fresh);
+        assert_eq!(initial.get(&2), Some(&9));
+        assert_eq!(initial.get(&3), Some(&1));
+        assert_eq!(initial.len(), 2);
+    }
+
+    #[test]
+    fn loop_aborted_scrape_preserves_running_state_and_initial_drops() {
+        let before = CardFarmerState {
+            is_running: true,
+            started_at_ms: 55,
+            has_community_cookies: true,
+            active_games: vec![active(1, "Alpha", 3, 5, 2.5)],
+            queued_games: vec![queued(2, "Beta", 2, 0.5)],
+            completed_games: vec![],
+            cards_dropped_this_session: 2,
+            next_check_at_ms: Some(300),
+        };
+        let mut state = before.clone();
+        let mut initial = HashMap::from([(1, 5), (2, 2)]);
+        let initial_before = initial.clone();
+
+        let decision = apply_loop_scrape_outcome(&mut state, &mut initial, ScrapeOutcome::Aborted);
+
+        assert_eq!(decision, LoopScrapeDecision::Aborted);
+        assert_eq!(state, before);
+        assert_eq!(initial, initial_before);
+    }
+
+    #[test]
+    fn loop_completed_scrape_reconciles_and_stops_on_empty_fresh() {
+        let mut state = CardFarmerState {
+            is_running: true,
+            started_at_ms: 55,
+            has_community_cookies: true,
+            active_games: vec![active(1, "Alpha", 3, 3, 2.5)],
+            queued_games: vec![queued(2, "Beta", 2, 0.5)],
+            completed_games: vec![],
+            cards_dropped_this_session: 1,
+            next_check_at_ms: Some(300),
+        };
+        let mut initial = HashMap::from([(1, 3), (2, 2)]);
+        let fresh = vec![queued(1, "Alpha", 1, 2.5), queued(3, "Gamma", 4, 0.5)];
+
+        let decision =
+            apply_loop_scrape_outcome(&mut state, &mut initial, ScrapeOutcome::Completed(fresh));
+        assert_eq!(
+            decision,
+            LoopScrapeDecision::Completed {
+                keep_running: true,
+                apps_to_idle: vec![1],
+            }
+        );
+        assert_eq!(state.cards_dropped_this_session, 5);
+        assert_eq!(state.active_games[0].app_id, 1);
+        assert_eq!(state.active_games[0].drops_remaining, 1);
+        assert_eq!(
+            state
+                .queued_games
+                .iter()
+                .map(|g| g.app_id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert!(state.is_running);
+
+        let decision = apply_loop_scrape_outcome(
+            &mut state,
+            &mut initial,
+            ScrapeOutcome::Completed(Vec::new()),
+        );
+        assert_eq!(
+            decision,
+            LoopScrapeDecision::Completed {
+                keep_running: false,
+                apps_to_idle: Vec::new(),
+            }
+        );
+        assert!(!state.is_running);
+        assert!(state.active_games.is_empty());
+        assert!(state.queued_games.is_empty());
+        assert_eq!(state.next_check_at_ms, None);
+    }
+
+    #[test]
+    fn start_aborted_scrape_maps_to_exact_error_and_completed_passes_through() {
+        let err = start_scrape_result(ScrapeOutcome::Aborted).unwrap_err();
+        match err {
+            EngineError::Steam(message) => assert_eq!(
+                message,
+                "Không thể tải danh sách huy hiệu từ Steam Community. Vui lòng kiểm tra kết nối mạng và cookie."
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let games = vec![queued(1, "Alpha", 2, 1.5)];
+        let result = start_scrape_result(ScrapeOutcome::Completed(games.clone())).unwrap();
+        assert_eq!(result, games);
+    }
+
+    #[test]
+    fn rollback_cancelled_start_clears_state_only_without_newer_token() {
+        let h = test_harness();
+        {
+            let mut state = lock_or_recover(&h.farmer.state);
+            state.is_running = true;
+            state.next_check_at_ms = Some(42);
+        }
+        assert!(h.farmer.rollback_cancelled_start());
+        {
+            let state = lock_or_recover(&h.farmer.state);
+            assert!(!state.is_running);
+            assert_eq!(state.next_check_at_ms, None);
+        }
+
+        {
+            let mut state = lock_or_recover(&h.farmer.state);
+            state.is_running = true;
+            state.next_check_at_ms = Some(99);
+        }
+        *lock_or_recover(&h.farmer.cts) = Some(CancellationToken::new());
+        assert!(!h.farmer.rollback_cancelled_start());
+        {
+            let state = lock_or_recover(&h.farmer.state);
+            assert!(state.is_running);
+            assert_eq!(state.next_check_at_ms, Some(99));
+        }
+
+        lock_or_recover(&h.farmer.cts).as_ref().unwrap().cancel();
+        assert!(h.farmer.rollback_cancelled_start());
+        assert!(!lock_or_recover(&h.farmer.state).is_running);
+        assert_eq!(lock_or_recover(&h.farmer.state).next_check_at_ms, None);
     }
 }
