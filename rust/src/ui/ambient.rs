@@ -1,0 +1,1 @@
+//! CPU ambient background painter.
