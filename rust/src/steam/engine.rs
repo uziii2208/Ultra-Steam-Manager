@@ -40,14 +40,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::models::{
-    normalize_persona_state, AccountProfile, AchievementItem, GameItem, GameSamData, StatItem,
-    AUTH_MODE_LOCAL, AUTH_MODE_STEAMKIT,
+    normalize_persona_state, AccountProfile, AchievementItem, GameItem, GameSamData, IdlingStatus,
+    StatItem, AUTH_MODE_LOCAL, AUTH_MODE_STEAMKIT,
 };
 use crate::services::http::HttpClient;
 use crate::services::local_steam::LocalSteam;
 use crate::storage::{Storage, StorageError};
 
 use super::credentials::GuardSession;
+use super::idling::{IdlingController, MAX_STEAM_CONCURRENT_SLOTS};
 use super::job_wait::JobWaiter;
 use super::sam::{
     compose_sam_data, compute_modified_achievement_blocks, encode_stat_value,
@@ -75,7 +76,6 @@ const SESSION_EXPIRED_MESSAGE: &str = "Phiên đăng nhập đã hết hạn, vu
 const LOGON_SUPERSEDED_MESSAGE: &str = "Phiên đăng nhập đã bị hủy hoặc thay thế.";
 pub(crate) const ENGINE_SHUTTING_DOWN_MESSAGE: &str = "Ứng dụng đang tắt, không thể đăng nhập.";
 
-const MAX_STEAM_CONCURRENT_SLOTS: usize = 32;
 const SAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const SAM_RETRY_DELAY: Duration = Duration::from_millis(350);
 const STORE_STATS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,6 +106,8 @@ const CLAIM_GRANTED_MESSAGE: &str =
 const CLAIM_ALREADY_LICENSED_MESSAGE: &str =
     "Trò chơi / Gói nội dung này đã có sẵn trong tài khoản Steam của bạn.";
 const CLAIM_STORE_REQUIRED_MESSAGE: &str = "Gói khuyến mãi 100% này yêu cầu xác nhận giỏ hàng 0₫ trên Steam Store — đang mở trang nhận game...";
+const IDLING_LOGIN_REQUIRED_MESSAGE: &str = "Chưa đăng nhập tài khoản Steam.";
+const LOCAL_IDLING_MODE_ERROR: &str = "Chế độ 'Steam trên máy' chỉ dùng để xem thư viện/SAM cục bộ. Hãy đăng nhập qua Quét mã QR hoặc Tài khoản Steam để treo giờ chơi thật trên máy chủ Valve!";
 
 /// State machine of a QR login session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -415,6 +417,8 @@ pub struct SteamEngine {
     licensed_app_ids: Mutex<HashSet<i32>>,
     requested_free_license_apps: Mutex<HashSet<i32>>,
     games_cache: Mutex<HashMap<String, Vec<GameItem>>>,
+    idling: Mutex<IdlingController>,
+    temp_game_session_active: AtomicBool,
     shutting_down: AtomicBool,
     reconnect_in_flight: AtomicBool,
     reconnect_epoch: AtomicU64,
@@ -448,6 +452,8 @@ impl SteamEngine {
             licensed_app_ids: Mutex::new(HashSet::new()),
             requested_free_license_apps: Mutex::new(HashSet::new()),
             games_cache: Mutex::new(HashMap::new()),
+            idling: Mutex::new(IdlingController::new()),
+            temp_game_session_active: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             reconnect_in_flight: AtomicBool::new(false),
             reconnect_epoch: AtomicU64::new(0),
@@ -490,6 +496,12 @@ impl SteamEngine {
 
     fn lock_games_cache(&self) -> MutexGuard<'_, HashMap<String, Vec<GameItem>>> {
         self.games_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_idling(&self) -> MutexGuard<'_, IdlingController> {
+        self.idling
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -559,24 +571,23 @@ impl SteamEngine {
             return Ok(None);
         };
 
-        if record.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
-            return self
-                .select_local_account(Some(&record.steam_id))
-                .await
-                .map(Some);
-        }
-
-        let Some(refresh_token) = self.storage.decrypt_refresh_token(&record) else {
-            return Err(EngineError::Steam(SESSION_EXPIRED_MESSAGE.to_string()));
+        let profile = if record.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
+            self.select_local_account(Some(&record.steam_id)).await?
+        } else {
+            let refresh_token = self
+                .storage
+                .decrypt_refresh_token(&record)
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| EngineError::Steam(SESSION_EXPIRED_MESSAGE.to_string()))?;
+            let hint = record.to_profile();
+            self.logon_with_refresh_token(&record.username, &refresh_token, Some(hint))
+                .await?
         };
-        if refresh_token.trim().is_empty() {
-            return Err(EngineError::Steam(SESSION_EXPIRED_MESSAGE.to_string()));
-        }
 
-        let hint = record.to_profile();
-        let profile = self
-            .logon_with_refresh_token(&record.username, &refresh_token, Some(hint))
-            .await?;
+        let (auto_ids, auto_enabled) = self.storage.auto_idle_config();
+        if auto_enabled && !auto_ids.is_empty() && self.active_account().is_some() {
+            let _ = self.set_idling_apps(&auto_ids).await;
+        }
         Ok(Some(profile))
     }
 
@@ -1343,12 +1354,18 @@ impl SteamEngine {
                 if !anti_engine.is_cm_logged_on() {
                     continue;
                 }
-                if !anti_engine.storage.get_preferences().anti_away {
+                if anti_engine.storage.get_preferences().anti_away {
+                    if let Some(active) = anti_engine.active_account() {
+                        let _ = anti_friends
+                            .set_persona_state(map_persona_state(&active.persona_state));
+                    }
+                }
+                let batch = anti_engine.lock_idling().tick(now_unix_millis());
+                if batch.is_empty() {
                     continue;
                 }
-                if let Some(active) = anti_engine.active_account() {
-                    let _ =
-                        anti_friends.set_persona_state(map_persona_state(&active.persona_state));
+                if !anti_engine.lock_state().playing_session_blocked {
+                    anti_engine.broadcast_games_played(&batch, false);
                 }
             }
         });
@@ -1556,6 +1573,7 @@ impl SteamEngine {
         self.cancel_reconnect();
         self.dispose_all_guard_sessions().await;
         let _gate = self.session_gate.lock().await;
+        self.clear_all_idling();
         self.teardown_session().await;
 
         let candidates = self.local_steam.local_account_candidates();
@@ -1655,6 +1673,7 @@ impl SteamEngine {
                 "Không tìm thấy phiên đã lưu cho tài khoản này.".to_string(),
             ));
         };
+        self.clear_all_idling();
         if record.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
             return self.select_local_account(Some(&record.steam_id)).await;
         }
@@ -1704,6 +1723,7 @@ impl SteamEngine {
             return Ok(self.active_account());
         }
 
+        self.clear_all_idling();
         self.cancel_reconnect();
         {
             // Acquire the session gate before removal + teardown so a
@@ -1765,6 +1785,142 @@ impl SteamEngine {
     }
 
     // =========================================================================
+    // Idling engine operations
+    // =========================================================================
+
+    pub fn get_idling_status(&self) -> IdlingStatus {
+        let (auto_ids, auto_enabled) = self.storage.auto_idle_config();
+        let is_cm_connected = self.is_cm_logged_on();
+        self.lock_idling()
+            .status(is_cm_connected, auto_ids, auto_enabled)
+    }
+
+    pub async fn toggle_idling_app(
+        self: &Arc<Self>,
+        app_id: i32,
+    ) -> Result<IdlingStatus, EngineError> {
+        if app_id <= 0 {
+            return Ok(self.get_idling_status());
+        }
+        self.ensure_idling_capable().await?;
+        let now_ms = now_unix_millis();
+        let (added, batch) = {
+            let mut idling = self.lock_idling();
+            let added = idling.toggle_manual(app_id, now_ms);
+            (added, idling.current_batch().0)
+        };
+        let claim = added && !batch.is_empty();
+        self.broadcast_games_played(&batch, claim);
+        Ok(self.get_idling_status())
+    }
+
+    pub async fn set_idling_apps(
+        self: &Arc<Self>,
+        app_ids: &[i32],
+    ) -> Result<IdlingStatus, EngineError> {
+        let has_any = app_ids.iter().any(|id| *id > 0);
+        if has_any {
+            self.ensure_idling_capable().await?;
+        }
+        let now_ms = now_unix_millis();
+        let batch = {
+            let mut idling = self.lock_idling();
+            idling.set_manual(app_ids, now_ms);
+            idling.current_batch().0
+        };
+        let claim = has_any && !batch.is_empty();
+        self.broadcast_games_played(&batch, claim);
+        Ok(self.get_idling_status())
+    }
+
+    pub async fn stop_all_idling(self: &Arc<Self>) -> Result<IdlingStatus, EngineError> {
+        self.lock_idling().stop_all();
+        self.broadcast_games_played(&[], false);
+        Ok(self.get_idling_status())
+    }
+
+    pub async fn rotate_idling_batch_now(self: &Arc<Self>) -> Result<IdlingStatus, EngineError> {
+        let now_ms = now_unix_millis();
+        let (batch, has_pool) = {
+            let mut idling = self.lock_idling();
+            idling.rotate_now(now_ms);
+            let batch = idling.current_batch().0;
+            let has_pool = !batch.is_empty();
+            (batch, has_pool)
+        };
+        self.broadcast_games_played(&batch, has_pool);
+        Ok(self.get_idling_status())
+    }
+
+    pub async fn set_overlay_idling_apps(
+        self: &Arc<Self>,
+        source: &str,
+        app_ids: &[i32],
+    ) -> IdlingStatus {
+        let now_ms = now_unix_millis();
+        let (batch, overlay_nonempty) = {
+            let mut idling = self.lock_idling();
+            idling.set_overlay(source, app_ids, now_ms);
+            let batch = idling.current_batch().0;
+            let overlay_nonempty = app_ids.iter().any(|id| *id > 0);
+            (batch, overlay_nonempty)
+        };
+        let claim = overlay_nonempty && !batch.is_empty();
+        self.broadcast_games_played(&batch, claim);
+        self.get_idling_status()
+    }
+
+    pub fn set_auto_idle_list(
+        &self,
+        app_ids: &[i32],
+        enabled: bool,
+    ) -> Result<IdlingStatus, EngineError> {
+        self.storage.set_auto_idle_config(app_ids, enabled)?;
+        Ok(self.get_idling_status())
+    }
+
+    pub(crate) async fn ensure_idling_capable(self: &Arc<Self>) -> Result<(), EngineError> {
+        let Some(account) = self.active_account() else {
+            return Err(EngineError::Steam(
+                IDLING_LOGIN_REQUIRED_MESSAGE.to_string(),
+            ));
+        };
+        if account.mode.eq_ignore_ascii_case(AUTH_MODE_LOCAL) {
+            if let Some((username, token, hint)) = self.stored_cm_credentials(&account.steam_id) {
+                self.logon_with_refresh_token(&username, &token, Some(hint))
+                    .await?;
+                return Ok(());
+            }
+            return Err(EngineError::Steam(LOCAL_IDLING_MODE_ERROR.to_string()));
+        }
+        if !self.is_cm_logged_on() {
+            let has_credentials = {
+                let state = self.lock_state();
+                state
+                    .last_username
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                    && state
+                        .last_refresh_token
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+            };
+            if has_credentials {
+                self.schedule_auto_reconnect();
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_all_idling(self: &Arc<Self>) {
+        let logged_on = self.is_cm_logged_on();
+        self.lock_idling().stop_all();
+        if logged_on {
+            self.broadcast_games_played(&[], false);
+        }
+    }
+
+    // =========================================================================
     // SAM engine operations, temporary game session and free license claim
     // =========================================================================
 
@@ -1788,9 +1944,9 @@ impl SteamEngine {
         format!("App {app_id}")
     }
 
-    /// Hook for the idling pool batch (Task 4); no idling pool exists yet.
+    /// Current idling rotation batch (up to 32 app IDs).
     fn current_idling_batch(&self) -> Vec<i32> {
-        Vec::new()
+        self.lock_idling().current_batch().0
     }
 
     /// Sends `ClientGamesPlayed` for the given apps (capped at 32), optionally
@@ -1882,7 +2038,9 @@ impl SteamEngine {
                             licensed.insert(*granted as i32);
                         }
                     }
-                    engine.broadcast_games_played(&batch, false);
+                    if !engine.temp_game_session_active.load(Ordering::SeqCst) {
+                        engine.broadcast_games_played(&batch, false);
+                    }
                 }
             }
         });
@@ -1938,6 +2096,9 @@ impl SteamEngine {
             }
         }
 
+        if temporarily_added {
+            self.temp_game_session_active.store(true, Ordering::SeqCst);
+        }
         let _guard = TempGameSessionGuard {
             engine: Arc::clone(self),
             restore: temporarily_added,
@@ -2644,6 +2805,7 @@ impl SteamEngine {
         }
 
         self.dispose_all_guard_sessions().await;
+        self.clear_all_idling();
 
         let _gate = self.session_gate.lock().await;
         self.teardown_session().await;
@@ -2859,6 +3021,9 @@ struct TempGameSessionGuard {
 impl Drop for TempGameSessionGuard {
     fn drop(&mut self) {
         if self.restore {
+            self.engine
+                .temp_game_session_active
+                .store(false, Ordering::SeqCst);
             let batch = self.engine.current_idling_batch();
             self.engine.broadcast_games_played(&batch, false);
         }
@@ -2873,6 +3038,13 @@ fn now_unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -3862,5 +4034,174 @@ mod tests {
             let _guard = StatsWaiterGuard::store(Arc::clone(&handler), 10);
         }
         assert_eq!(handler.pending_store_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn idling_status_defaults_without_account() {
+        let (_dir, engine) = test_engine();
+        let status = engine.get_idling_status();
+        assert!(status.active_app_ids.is_empty());
+        assert!(status.current_batch_app_ids.is_empty());
+        assert_eq!(status.batch_index, 1);
+        assert_eq!(status.batch_count, 1);
+        assert_eq!(status.next_rotation_at_unix_ms, None);
+        assert!(!status.is_cm_connected);
+        assert!(status.started_at_unix_ms.is_empty());
+        assert!(status.auto_idle_app_ids.is_empty());
+        assert!(!status.auto_idle_enabled);
+    }
+
+    #[tokio::test]
+    async fn idling_operations_require_active_account() {
+        let (_dir, engine) = test_engine();
+        let expected = IDLING_LOGIN_REQUIRED_MESSAGE;
+
+        assert_eq!(
+            engine.toggle_idling_app(730).await.unwrap_err().to_string(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .set_idling_apps(&[730])
+                .await
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        // Invalid/empty toggles and non-account operations still succeed.
+        assert!(engine
+            .toggle_idling_app(0)
+            .await
+            .unwrap()
+            .active_app_ids
+            .is_empty());
+        assert!(engine
+            .set_idling_apps(&[])
+            .await
+            .unwrap()
+            .active_app_ids
+            .is_empty());
+        assert!(engine
+            .stop_all_idling()
+            .await
+            .unwrap()
+            .active_app_ids
+            .is_empty());
+        assert!(engine
+            .rotate_idling_batch_now()
+            .await
+            .unwrap()
+            .active_app_ids
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_mode_idling_reports_local_error_without_cm_token() {
+        let (_dir, engine) = test_engine();
+        activate_profile(&engine, local_profile("76561198000000001"));
+
+        let toggle_err = engine.toggle_idling_app(730).await.unwrap_err();
+        assert_eq!(toggle_err.to_string(), LOCAL_IDLING_MODE_ERROR);
+        let set_err = engine.set_idling_apps(&[730, 731]).await.unwrap_err();
+        assert_eq!(set_err.to_string(), LOCAL_IDLING_MODE_ERROR);
+        assert_eq!(
+            engine
+                .ensure_idling_capable()
+                .await
+                .unwrap_err()
+                .to_string(),
+            LOCAL_IDLING_MODE_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn steamkit_disconnected_ensure_idling_capable_schedules_known_reconnect() {
+        let (_dir, engine) = test_engine();
+        activate_profile(&engine, sample_profile());
+        engine.ensure_idling_capable().await.unwrap();
+        assert!(!engine.reconnect_in_flight.load(Ordering::SeqCst));
+
+        {
+            let mut state = engine.lock_state();
+            state.last_username = Some("alice".into());
+            state.last_refresh_token = Some("token".into());
+        }
+        engine.ensure_idling_capable().await.unwrap();
+        assert!(engine.reconnect_in_flight.load(Ordering::SeqCst));
+        engine.cancel_reconnect();
+    }
+
+    #[tokio::test]
+    async fn set_auto_idle_list_persists_and_reports_status() {
+        let (_dir, engine) = test_engine();
+        let status = engine
+            .set_auto_idle_list(&[10, 0, -1, 10, 20], true)
+            .unwrap();
+        assert_eq!(engine.storage.auto_idle_config(), (vec![10, 20], true));
+        assert_eq!(status.auto_idle_app_ids, vec![10, 20]);
+        assert!(status.auto_idle_enabled);
+
+        let status = engine.set_auto_idle_list(&[30], false).unwrap();
+        assert_eq!(engine.storage.auto_idle_config(), (vec![30], false));
+        assert_eq!(status.auto_idle_app_ids, vec![30]);
+        assert!(!status.auto_idle_enabled);
+    }
+
+    #[tokio::test]
+    async fn overlay_idling_apps_update_status_without_session() {
+        let (_dir, engine) = test_engine();
+        let status = engine
+            .set_overlay_idling_apps("unlocker", &[730, 731])
+            .await;
+        assert_eq!(status.active_app_ids, vec![730, 731]);
+        assert_eq!(status.current_batch_app_ids, vec![730, 731]);
+        assert!(!status.is_cm_connected);
+
+        let status = engine
+            .set_overlay_idling_apps("farmer", &[10, 20, 10])
+            .await;
+        assert_eq!(status.active_app_ids, vec![730, 731, 10, 20]);
+
+        let status = engine.set_overlay_idling_apps("unlocker", &[]).await;
+        assert_eq!(status.active_app_ids, vec![10, 20]);
+
+        let status = engine.stop_all_idling().await.unwrap();
+        assert!(status.active_app_ids.is_empty());
+        assert!(status.current_batch_app_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_clears_idling_state() {
+        let (_dir, engine) = test_engine();
+        engine
+            .set_overlay_idling_apps("unlocker", &[730, 731])
+            .await;
+        assert_eq!(engine.get_idling_status().active_app_ids, vec![730, 731]);
+        engine.shutdown().await;
+        let status = engine.get_idling_status();
+        assert!(status.active_app_ids.is_empty());
+        assert!(status.started_at_unix_ms.is_empty());
+    }
+
+    #[tokio::test]
+    async fn initialize_and_auto_resume_without_active_account_is_noop() {
+        let (_dir, engine) = test_engine();
+        engine.set_auto_idle_list(&[730], true).unwrap();
+        assert_eq!(engine.initialize_and_auto_resume().await.unwrap(), None);
+        assert!(engine.get_idling_status().active_app_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn temp_game_session_restores_current_idling_batch() {
+        let (_dir, engine) = test_engine();
+        engine
+            .set_overlay_idling_apps("unlocker", &[730, 731])
+            .await;
+        assert_eq!(engine.current_idling_batch(), vec![730, 731]);
+        // A temp game session without CM logon still short-circuits cleanly.
+        let value = engine.with_temp_game_session(999, async { 42 }).await;
+        assert_eq!(value, 42);
+        assert_eq!(engine.current_idling_batch(), vec![730, 731]);
+        assert!(!engine.temp_game_session_active.load(Ordering::SeqCst));
     }
 }
