@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -49,6 +49,7 @@ const QR_CONNECT_ERROR_MESSAGE: &str = "Không thể kết nối máy chủ Stea
 const QR_CONNECT_TIMEOUT_MESSAGE: &str = "Hết thời gian kết nối máy chủ Steam CM.";
 const LOGON_DISCONNECTED_MESSAGE: &str = "Kết nối tới máy chủ Steam bị ngắt.";
 const SESSION_EXPIRED_MESSAGE: &str = "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.";
+const LOGON_SUPERSEDED_MESSAGE: &str = "Phiên đăng nhập đã bị hủy hoặc thay thế.";
 
 /// State machine of a QR login session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -179,6 +180,32 @@ impl<T> SharedSender<T> {
     }
 }
 
+/// A background task that is aborted when dropped.
+#[derive(Default)]
+struct AbortOnDrop {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 struct CmSession {
     client: Arc<SteamClient>,
     steam_user: Arc<SteamUser>,
@@ -186,8 +213,69 @@ struct CmSession {
     intentional_disconnect: Arc<AtomicBool>,
     pump_cancel: CancellationToken,
     subscriptions: Vec<SubscriptionId>,
-    pump_handle: JoinHandle<()>,
-    anti_away_handle: JoinHandle<()>,
+    pump_task: AbortOnDrop,
+    anti_away_task: AbortOnDrop,
+}
+
+/// Owns the resources of an in-flight logon attempt.
+///
+/// If the logon future is dropped (cancelled, superseded or failed) before
+/// [`LogonResources::into_session`] is called, the guard aborts the background
+/// tasks, unsubscribes callbacks and disconnects the Steam client so nothing
+/// leaks into or stays in `EngineState`.
+struct LogonResources {
+    client: Arc<SteamClient>,
+    steam_user: Arc<SteamUser>,
+    steam_friends: Arc<SteamFriends>,
+    intentional_disconnect: Arc<AtomicBool>,
+    pump_cancel: CancellationToken,
+    subscriptions: Vec<SubscriptionId>,
+    pump_task: Option<AbortOnDrop>,
+    anti_away_task: Option<AbortOnDrop>,
+    defused: bool,
+}
+
+impl LogonResources {
+    fn into_session(mut self) -> CmSession {
+        self.defused = true;
+        CmSession {
+            client: Arc::clone(&self.client),
+            steam_user: Arc::clone(&self.steam_user),
+            steam_friends: Arc::clone(&self.steam_friends),
+            intentional_disconnect: Arc::clone(&self.intentional_disconnect),
+            pump_cancel: self.pump_cancel.clone(),
+            subscriptions: std::mem::take(&mut self.subscriptions),
+            pump_task: self.pump_task.take().unwrap_or_default(),
+            anti_away_task: self.anti_away_task.take().unwrap_or_default(),
+        }
+    }
+}
+
+impl Drop for LogonResources {
+    fn drop(&mut self) {
+        if self.defused {
+            return;
+        }
+        self.intentional_disconnect.store(true, Ordering::SeqCst);
+        self.pump_cancel.cancel();
+        if let Some(mut task) = self.pump_task.take() {
+            task.abort();
+        }
+        if let Some(mut task) = self.anti_away_task.take() {
+            task.abort();
+        }
+        for id in self.subscriptions.drain(..) {
+            self.client.unsubscribe(id);
+        }
+        let client = Arc::clone(&self.client);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                client.disconnect().await;
+            });
+        } else {
+            self.client.cm_client().request_disconnect();
+        }
+    }
 }
 
 struct QrCtx {
@@ -213,7 +301,6 @@ struct EngineState {
     last_username: Option<String>,
     last_refresh_token: Option<String>,
     session_generation: u64,
-    reconnect_epoch: u64,
     reconnect_cancel: Option<CancellationToken>,
     reconnect_task: Option<JoinHandle<()>>,
 }
@@ -226,6 +313,7 @@ pub struct SteamEngine {
     state: Mutex<EngineState>,
     shutting_down: AtomicBool,
     reconnect_in_flight: AtomicBool,
+    reconnect_epoch: AtomicU64,
 }
 
 impl SteamEngine {
@@ -245,12 +333,12 @@ impl SteamEngine {
                 last_username: None,
                 last_refresh_token: None,
                 session_generation: 0,
-                reconnect_epoch: 0,
                 reconnect_cancel: None,
                 reconnect_task: None,
             }),
             shutting_down: AtomicBool::new(false),
             reconnect_in_flight: AtomicBool::new(false),
+            reconnect_epoch: AtomicU64::new(0),
         })
     }
 
@@ -330,6 +418,7 @@ impl SteamEngine {
     }
 
     pub async fn start_qr_login(self: &Arc<Self>) -> Result<QrLoginStart, EngineError> {
+        self.cancel_reconnect();
         self.cleanup_terminal_qr_sessions().await;
 
         let client = SteamClient::new();
@@ -495,6 +584,9 @@ impl SteamEngine {
                 match poll_result {
                     Ok(Some(result)) => {
                         if !result.refresh_token.is_empty() {
+                            if poll_cancel.is_cancelled() {
+                                break;
+                            }
                             let current_url = qr.challenge_url();
                             {
                                 let mut sessions = poll_engine.lock_qr();
@@ -502,14 +594,18 @@ impl SteamEngine {
                                     ctx.status.mark_scanned(&current_url);
                                 }
                             }
-                            match poll_engine
-                                .logon_with_refresh_token(
+                            let outcome = tokio::select! {
+                                biased;
+                                _ = poll_cancel.cancelled() => {
+                                    break;
+                                }
+                                outcome = poll_engine.logon_for_qr(
                                     &result.account_name,
                                     &result.refresh_token,
-                                    None,
-                                )
-                                .await
-                            {
+                                    &poll_cancel,
+                                ) => outcome,
+                            };
+                            match outcome {
                                 Ok(account) => {
                                     terminal = Some(QrLoginState::Approved { account });
                                 }
@@ -632,20 +728,96 @@ impl SteamEngine {
         }
     }
 
+    fn reconnect_superseded(&self, reconnect_epoch: u64) -> bool {
+        self.reconnect_epoch.load(Ordering::SeqCst) != reconnect_epoch
+            || self.shutting_down.load(Ordering::SeqCst)
+            || self.is_cm_logged_on()
+    }
+
+    fn logon_aborted(
+        &self,
+        reconnect_epoch: Option<u64>,
+        cancel: Option<&CancellationToken>,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some(epoch) = reconnect_epoch {
+            if self.reconnect_superseded(epoch) {
+                return true;
+            }
+        }
+        cancel.is_some_and(|token| token.is_cancelled())
+    }
+
     pub async fn logon_with_refresh_token(
         self: &Arc<Self>,
         username: &str,
         refresh_token: &str,
         hint: Option<AccountProfile>,
     ) -> Result<AccountProfile, EngineError> {
+        self.cancel_reconnect();
         if username.trim().is_empty() || refresh_token.is_empty() {
             return Err(EngineError::Steam(SESSION_EXPIRED_MESSAGE.to_string()));
         }
+        self.logon_core(username, refresh_token, hint, None, None)
+            .await
+    }
 
+    async fn logon_for_qr(
+        self: &Arc<Self>,
+        username: &str,
+        refresh_token: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AccountProfile, EngineError> {
+        self.cancel_reconnect();
+        if username.trim().is_empty() || refresh_token.is_empty() {
+            return Err(EngineError::Steam(SESSION_EXPIRED_MESSAGE.to_string()));
+        }
+        self.logon_core(username, refresh_token, None, None, Some(cancel))
+            .await
+    }
+
+    async fn logon_for_reconnect(
+        self: &Arc<Self>,
+        username: &str,
+        refresh_token: &str,
+        hint: AccountProfile,
+        reconnect_epoch: u64,
+    ) -> Result<AccountProfile, EngineError> {
+        if username.trim().is_empty() || refresh_token.is_empty() {
+            return Err(EngineError::Steam(SESSION_EXPIRED_MESSAGE.to_string()));
+        }
+        self.logon_core(
+            username,
+            refresh_token,
+            Some(hint),
+            Some(reconnect_epoch),
+            None,
+        )
+        .await
+    }
+
+    async fn logon_core(
+        self: &Arc<Self>,
+        username: &str,
+        refresh_token: &str,
+        hint: Option<AccountProfile>,
+        reconnect_epoch: Option<u64>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<AccountProfile, EngineError> {
         let _gate = self.session_gate.lock().await;
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
         self.teardown_session().await;
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
 
-        let result = self.logon_inner(username, refresh_token, hint).await;
+        let result = self
+            .logon_inner(username, refresh_token, hint, reconnect_epoch, cancel)
+            .await;
         if result.is_err() {
             self.teardown_session().await;
         }
@@ -657,7 +829,12 @@ impl SteamEngine {
         username: &str,
         refresh_token: &str,
         hint: Option<AccountProfile>,
+        reconnect_epoch: Option<u64>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<AccountProfile, EngineError> {
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
         let generation = self.lock_state().session_generation;
         let client = SteamClient::new();
         let steam_user = client
@@ -679,6 +856,10 @@ impl SteamEngine {
         let logged_on_ok = Arc::new(AtomicBool::new(false));
         let intentional = Arc::new(AtomicBool::new(false));
         let pump_cancel = CancellationToken::new();
+        let licenses_state: Arc<Mutex<Vec<License>>> = Arc::new(Mutex::new(Vec::new()));
+        let playing_blocked = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let connection_lost = Arc::new(AtomicBool::new(false));
 
         let connected_sub = client.subscribe::<ConnectedCallback>(Box::new({
             let steam_user = Arc::clone(&steam_user);
@@ -708,7 +889,6 @@ impl SteamEngine {
         }));
 
         let logged_on_sub = client.subscribe::<LoggedOnCallback>(Box::new({
-            let engine = Arc::clone(self);
             let logon_sender = Arc::clone(&logon_sender);
             let logon_done = Arc::clone(&logon_done);
             let logged_on_ok = Arc::clone(&logged_on_ok);
@@ -718,11 +898,6 @@ impl SteamEngine {
                 let client_steam_id = callback.client_steam_id();
                 if result == EResult::OK {
                     logged_on_ok.store(true, Ordering::SeqCst);
-                    let mut state = engine.lock_state();
-                    if state.session_generation == generation {
-                        state.is_cm_logged_on = true;
-                        state.cm_steam_id = client_steam_id.map(|id| id.convert_to_u64());
-                    }
                 }
                 if !logon_done.swap(true, Ordering::SeqCst) {
                     logon_sender.send(LogonSignal::Result {
@@ -746,11 +921,16 @@ impl SteamEngine {
 
         let license_sub = client.subscribe::<LicenseListCallback>(Box::new({
             let engine = Arc::clone(self);
+            let licenses_state = Arc::clone(&licenses_state);
+            let committed = Arc::clone(&committed);
             move |callback| {
                 if callback.result() == EResult::OK {
                     let licenses = callback.license_list().to_vec();
+                    *licenses_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = licenses.clone();
                     let mut state = engine.lock_state();
-                    if state.session_generation == generation {
+                    if committed.load(Ordering::SeqCst) && state.session_generation == generation {
                         state.owned_licenses = licenses;
                     }
                 }
@@ -759,10 +939,13 @@ impl SteamEngine {
 
         let playing_sub = client.subscribe::<PlayingSessionStateCallback>(Box::new({
             let engine = Arc::clone(self);
+            let playing_blocked = Arc::clone(&playing_blocked);
+            let committed = Arc::clone(&committed);
             move |callback| {
                 let blocked = callback.playing_blocked();
+                playing_blocked.store(blocked, Ordering::SeqCst);
                 let mut state = engine.lock_state();
-                if state.session_generation == generation {
+                if committed.load(Ordering::SeqCst) && state.session_generation == generation {
                     state.playing_session_blocked = blocked;
                 }
             }
@@ -775,7 +958,10 @@ impl SteamEngine {
             let logon_done = Arc::clone(&logon_done);
             let logged_on_ok = Arc::clone(&logged_on_ok);
             let intentional = Arc::clone(&intentional);
+            let committed = Arc::clone(&committed);
+            let connection_lost = Arc::clone(&connection_lost);
             move |callback| {
+                connection_lost.store(true, Ordering::SeqCst);
                 connected_sender.send(Err(LOGON_DISCONNECTED_MESSAGE.to_string()));
                 let current = {
                     let mut state = engine.lock_state();
@@ -792,6 +978,7 @@ impl SteamEngine {
                     return;
                 }
                 if current
+                    && committed.load(Ordering::SeqCst)
                     && logged_on_ok.load(Ordering::SeqCst)
                     && !callback.user_initiated()
                     && !intentional.load(Ordering::SeqCst)
@@ -838,9 +1025,10 @@ impl SteamEngine {
             }
         });
 
-        // Store the session before the first await so an abort/teardown can
-        // always clean up the client and its background tasks.
-        let session = CmSession {
+        // The guard owns the client and its background tasks until the logon
+        // commits. Dropping the logon future (cancel/abort) cleans everything
+        // up instead of leaving an orphaned session in `EngineState`.
+        let resources = LogonResources {
             client: Arc::clone(&client),
             steam_user: Arc::clone(&steam_user),
             steam_friends: Arc::clone(&steam_friends),
@@ -854,18 +1042,13 @@ impl SteamEngine {
                 playing_sub,
                 disconnected_sub,
             ],
-            pump_handle,
-            anti_away_handle,
+            pump_task: Some(AbortOnDrop::new(pump_handle)),
+            anti_away_task: Some(AbortOnDrop::new(anti_away_handle)),
+            defused: false,
         };
-        {
-            let mut state = self.lock_state();
-            state.session = Some(session);
-            state.last_username = Some(username.to_string());
-            state.last_refresh_token = Some(refresh_token.to_string());
-            state.is_cm_logged_on = false;
-            state.cm_steam_id = None;
-            state.playing_session_blocked = false;
-            state.owned_licenses.clear();
+
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
         }
 
         if let Err(err) = client.connect(None) {
@@ -909,6 +1092,12 @@ impl SteamEngine {
                 &format!("{extended:?}"),
             )));
         }
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
+        if connection_lost.load(Ordering::SeqCst) {
+            return Err(EngineError::Steam(LOGON_DISCONNECTED_MESSAGE.to_string()));
+        }
 
         let steam_id = callback_steam_id
             .or_else(|| steam_user.steam_id())
@@ -942,6 +1131,12 @@ impl SteamEngine {
         let wait_persona = wait_for_persona(persona_rx, PROFILE_PERSONA_WAIT);
         let ((xml_persona, xml_avatar), callback_persona) =
             tokio::join!(fetch_profile, wait_persona);
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
+        if connection_lost.load(Ordering::SeqCst) {
+            return Err(EngineError::Steam(LOGON_DISCONNECTED_MESSAGE.to_string()));
+        }
 
         let resolved_persona = callback_persona
             .filter(|name| !name.trim().is_empty())
@@ -972,16 +1167,34 @@ impl SteamEngine {
             persona_state: target_state,
             custom_status,
         };
+        if self.logon_aborted(reconnect_epoch, cancel) {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
+        if connection_lost.load(Ordering::SeqCst) {
+            return Err(EngineError::Steam(LOGON_DISCONNECTED_MESSAGE.to_string()));
+        }
+        if self.lock_state().session_generation != generation {
+            return Err(EngineError::Steam(LOGON_SUPERSEDED_MESSAGE.to_string()));
+        }
+
         let saved = self.storage.upsert_account(&profile, Some(refresh_token))?;
+        let licenses = licenses_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let playing = playing_blocked.load(Ordering::SeqCst);
+        let session = resources.into_session();
         {
             let mut state = self.lock_state();
-            if state.session_generation == generation {
-                state.active_account = Some(saved.clone());
-                state.is_cm_logged_on = true;
-                state.cm_steam_id = Some(steam_id_u64);
-                state.last_username = Some(username.to_string());
-                state.last_refresh_token = Some(refresh_token.to_string());
-            }
+            state.active_account = Some(saved.clone());
+            state.session = Some(session);
+            state.is_cm_logged_on = true;
+            state.cm_steam_id = Some(steam_id_u64);
+            state.owned_licenses = licenses;
+            state.playing_session_blocked = playing;
+            state.last_username = Some(username.to_string());
+            state.last_refresh_token = Some(refresh_token.to_string());
+            committed.store(true, Ordering::SeqCst);
         }
         Ok(saved)
     }
@@ -1001,8 +1214,8 @@ impl SteamEngine {
             None => None,
         };
 
-        let _gate = self.session_gate.lock().await;
         self.cancel_reconnect();
+        let _gate = self.session_gate.lock().await;
         self.teardown_session().await;
 
         let candidates = self.local_steam.local_account_candidates();
@@ -1097,6 +1310,7 @@ impl SteamEngine {
         self: &Arc<Self>,
         key: &str,
     ) -> Result<AccountProfile, EngineError> {
+        self.cancel_reconnect();
         let Some(record) = self.storage.find_record(key) else {
             return Err(EngineError::Local(
                 "Không tìm thấy phiên đã lưu cho tài khoản này.".to_string(),
@@ -1252,8 +1466,8 @@ impl SteamEngine {
         };
         session.intentional_disconnect.store(true, Ordering::SeqCst);
         session.pump_cancel.cancel();
-        session.pump_handle.abort();
-        session.anti_away_handle.abort();
+        session.pump_task.abort();
+        session.anti_away_task.abort();
         for id in session.subscriptions.drain(..) {
             session.client.unsubscribe(id);
         }
@@ -1266,7 +1480,7 @@ impl SteamEngine {
     fn cancel_reconnect(&self) {
         let (cancel, handle) = {
             let mut state = self.lock_state();
-            state.reconnect_epoch = state.reconnect_epoch.wrapping_add(1);
+            self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
             (state.reconnect_cancel.take(), state.reconnect_task.take())
         };
         if let Some(cancel) = cancel {
@@ -1293,8 +1507,10 @@ impl SteamEngine {
         let cancel = CancellationToken::new();
         let epoch = {
             let mut state = self.lock_state();
-            state.reconnect_epoch = state.reconnect_epoch.wrapping_add(1);
-            let epoch = state.reconnect_epoch;
+            let epoch = self
+                .reconnect_epoch
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
             state.reconnect_cancel = Some(cancel.clone());
             state.reconnect_task = None;
             epoch
@@ -1311,6 +1527,7 @@ impl SteamEngine {
                 if task_cancel.is_cancelled()
                     || engine.shutting_down.load(Ordering::SeqCst)
                     || engine.is_cm_logged_on()
+                    || engine.reconnect_epoch.load(Ordering::SeqCst) != epoch
                 {
                     break;
                 }
@@ -1331,24 +1548,29 @@ impl SteamEngine {
                 let (Some(username), Some(refresh_token)) = (username, refresh_token) else {
                     break;
                 };
-                if engine
-                    .logon_with_refresh_token(&username, &refresh_token, Some(account))
-                    .await
-                    .is_ok()
+                let result = engine
+                    .logon_for_reconnect(&username, &refresh_token, account, epoch)
+                    .await;
+                if engine.reconnect_epoch.load(Ordering::SeqCst) != epoch
+                    || engine.shutting_down.load(Ordering::SeqCst)
+                    || engine.is_cm_logged_on()
                 {
+                    break;
+                }
+                if result.is_ok() {
                     break;
                 }
             }
             engine.reconnect_in_flight.store(false, Ordering::SeqCst);
             let mut state = engine.lock_state();
-            if state.reconnect_epoch == epoch {
+            if engine.reconnect_epoch.load(Ordering::SeqCst) == epoch {
                 state.reconnect_cancel = None;
                 state.reconnect_task = None;
             }
         });
 
         let mut state = self.lock_state();
-        if state.reconnect_epoch == epoch {
+        if self.reconnect_epoch.load(Ordering::SeqCst) == epoch {
             state.reconnect_task = Some(handle);
         } else {
             handle.abort();
@@ -1770,5 +1992,119 @@ mod tests {
         ));
         assert_eq!(engine.initialize_and_auto_resume().await.unwrap(), None);
         assert_eq!(engine.logout_account(None).await.unwrap(), None);
+    }
+
+    fn test_engine() -> (tempfile::TempDir, Arc<SteamEngine>) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(SecretVault::from_key([4u8; 32]));
+        let storage = Arc::new(Storage::new(dir.path().to_path_buf(), vault).unwrap());
+        let local_steam = Arc::new(LocalSteam::new(HttpClient::new()));
+        let engine = SteamEngine::new(storage, local_steam);
+        (dir, engine)
+    }
+
+    #[test]
+    fn cancel_reconnect_cancels_token_and_supersedes_epoch() {
+        let (_dir, engine) = test_engine();
+        let epoch = engine
+            .reconnect_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        assert!(!engine.reconnect_superseded(epoch));
+
+        let token = CancellationToken::new();
+        {
+            let mut state = engine.lock_state();
+            state.reconnect_cancel = Some(token.clone());
+        }
+        engine.reconnect_in_flight.store(true, Ordering::SeqCst);
+
+        engine.cancel_reconnect();
+        assert!(token.is_cancelled());
+        assert!(engine.reconnect_superseded(epoch));
+        assert!(!engine.reconnect_in_flight.load(Ordering::SeqCst));
+        assert!(engine.lock_state().reconnect_cancel.is_none());
+
+        let fresh_epoch = engine.reconnect_epoch.load(Ordering::SeqCst);
+        assert!(!engine.reconnect_superseded(fresh_epoch));
+
+        // A cancelled reconnect epoch must never be accepted by the gated logon.
+        assert!(engine.logon_aborted(Some(epoch), None));
+        assert!(!engine.logon_aborted(Some(fresh_epoch), None));
+    }
+
+    #[tokio::test]
+    async fn logon_abort_respects_cancellation_and_shutdown() {
+        let (_dir, engine) = test_engine();
+        assert!(!engine.logon_aborted(None, None));
+
+        let token = CancellationToken::new();
+        assert!(!engine.logon_aborted(None, Some(&token)));
+        token.cancel();
+        assert!(engine.logon_aborted(None, Some(&token)));
+
+        let epoch = engine
+            .reconnect_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        assert!(!engine.logon_aborted(Some(epoch), None));
+        assert!(!engine.reconnect_superseded(epoch));
+        engine.cancel_reconnect();
+        assert!(engine.logon_aborted(Some(epoch), None));
+
+        engine.shutdown().await;
+        assert!(engine.logon_aborted(None, None));
+    }
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn logon_resources_drop_cleans_up_without_committing() {
+        let client = SteamClient::new();
+        let steam_user = client.get_required_handler::<SteamUser>().unwrap();
+        let steam_friends = client.get_required_handler::<SteamFriends>().unwrap();
+        let subscription = client.subscribe::<ConnectedCallback>(Box::new(|_| {}));
+        assert_eq!(client.callback_manager().subscription_count(), 1);
+
+        let intentional = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let pump_aborted = Arc::new(AtomicBool::new(false));
+        let anti_aborted = Arc::new(AtomicBool::new(false));
+        let pump_probe = DropProbe(Arc::clone(&pump_aborted));
+        let anti_probe = DropProbe(Arc::clone(&anti_aborted));
+        let pump_task = AbortOnDrop::new(tokio::spawn(async move {
+            let _probe = pump_probe;
+            std::future::pending::<()>().await;
+        }));
+        let anti_away_task = AbortOnDrop::new(tokio::spawn(async move {
+            let _probe = anti_probe;
+            std::future::pending::<()>().await;
+        }));
+        let guard = LogonResources {
+            client: Arc::clone(&client),
+            steam_user,
+            steam_friends,
+            intentional_disconnect: Arc::clone(&intentional),
+            pump_cancel: cancel.clone(),
+            subscriptions: vec![subscription],
+            pump_task: Some(pump_task),
+            anti_away_task: Some(anti_away_task),
+            defused: false,
+        };
+
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert!(intentional.load(Ordering::SeqCst));
+        assert!(cancel.is_cancelled());
+        assert_eq!(client.callback_manager().subscription_count(), 0);
+        assert!(pump_aborted.load(Ordering::SeqCst));
+        assert!(anti_aborted.load(Ordering::SeqCst));
     }
 }
