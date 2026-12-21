@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::app::{AppState, Command, CoreHandle};
-use crate::models::{AccountProfile, AUTH_MODE_LOCAL};
+use crate::models::{AccountProfile, LocalSteamAccountCandidate, AUTH_MODE_LOCAL};
 use crate::steam::engine::QrLoginState;
 use crate::ui::i18n::{hero_words, t, tf, Language};
 use crate::ui::images::{render_qr_rgba, url_hash};
@@ -128,13 +128,185 @@ pub fn guard_desc_key(guard_kind: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QrTerminalDisplay {
+    Expired(String),
+    Error(String),
+    Approved,
+}
+
+#[derive(Clone, PartialEq)]
+struct LastActiveAccount {
+    key: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ObservedError {
+    value: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct LocalRefreshBaseline {
+    accounts: Vec<LocalSteamAccountCandidate>,
+    installed: bool,
+    running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QrPanel {
+    Loading,
+    Waiting,
+    Scanned,
+    Approved,
+    Expired(String),
+    Error(String),
+}
+
+fn qr_panel_shows_regenerate(panel: &QrPanel) -> bool {
+    matches!(panel, QrPanel::Expired(_) | QrPanel::Error(_))
+}
+
+fn resolve_qr_panel(
+    snapshot: &AppState,
+    state: &SignInState,
+    terminal: Option<&QrTerminalDisplay>,
+    lang: Language,
+) -> QrPanel {
+    match snapshot.qr_state.as_ref() {
+        Some(QrLoginState::Waiting { .. }) => QrPanel::Waiting,
+        Some(QrLoginState::Scanned { .. }) => QrPanel::Scanned,
+        Some(QrLoginState::Approved { .. }) => QrPanel::Approved,
+        Some(QrLoginState::Expired { message }) => {
+            let text = if message.trim().is_empty() {
+                t(lang, "signIn.qr.expired")
+            } else {
+                message.clone()
+            };
+            QrPanel::Expired(text)
+        }
+        Some(QrLoginState::Error { message }) => {
+            let text = if message.trim().is_empty() {
+                snapshot
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| t(lang, "signIn.qr.expired"))
+            } else {
+                message.clone()
+            };
+            QrPanel::Error(text)
+        }
+        None => {
+            if state.qr_starting || snapshot.qr_session_id.is_some() {
+                return QrPanel::Loading;
+            }
+            match terminal {
+                Some(QrTerminalDisplay::Expired(message)) => {
+                    QrPanel::Expired(if message.trim().is_empty() {
+                        t(lang, "signIn.qr.expired")
+                    } else {
+                        message.clone()
+                    })
+                }
+                Some(QrTerminalDisplay::Error(message)) => {
+                    QrPanel::Error(if message.trim().is_empty() {
+                        snapshot
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| t(lang, "signIn.qr.expired"))
+                    } else {
+                        message.clone()
+                    })
+                }
+                Some(QrTerminalDisplay::Approved) => QrPanel::Approved,
+                None => QrPanel::Loading,
+            }
+        }
+    }
+}
+
 /// Reconcile UI-local sign-in state with the latest Core snapshot.
 ///
-/// This creates/swaps/drops the QR texture from the snapshot's challenge URL,
-/// resets QR auto-start bookkeeping, clears a stale Steam Guard draft when the
-/// prompt sequence changes, and resets submitting flags when Core reports an
-/// error, a new guard prompt or a completed login.
+/// QR textures follow the snapshot's challenge URL, terminal QR states are
+/// retained locally so recovery survives Core clearing `qr_state`, Core errors
+/// are treated as edges (one reaction per new/changed `last_error`), and
+/// account transitions reset the view like a React unmount/remount.
 pub fn sync_from_snapshot(state: &mut SignInState, snapshot: &AppState, ui_ctx: &egui::Context) {
+    // --- Account transitions reset the sign-in view (mirrors unmount) ---
+    let current_active = snapshot
+        .active_account
+        .as_ref()
+        .map(|account| account.key.clone());
+    let previous_active = ui_ctx
+        .data(|data| data.get_temp::<LastActiveAccount>(last_active_id()))
+        .is_some_and(|last| last.key.is_some());
+    let account_transition = current_active.is_some() || previous_active;
+    if account_transition {
+        reset_sign_in_ui(ui_ctx, state);
+        set_observed_error(ui_ctx, snapshot.last_error.clone());
+    }
+    ui_ctx.data_mut(|data| {
+        data.insert_temp(
+            last_active_id(),
+            LastActiveAccount {
+                key: current_active,
+            },
+        )
+    });
+
+    // --- Tab switches clear stale tab-scoped errors ---
+    let previous_tab = ui_ctx.data(|data| data.get_temp::<AuthTab>(last_tab_id()));
+    if let Some(previous_tab) = previous_tab {
+        if previous_tab != state.active_tab {
+            if state.active_tab != AuthTab::Credentials {
+                state.cred_error = None;
+            }
+            if state.active_tab != AuthTab::Local {
+                state.local_error = None;
+            }
+        }
+    }
+    ui_ctx.data_mut(|data| data.insert_temp(last_tab_id(), state.active_tab));
+
+    // --- Steam Guard prompt bookkeeping (new sequence clears stale errors) ---
+    let prompt_seq = snapshot.guard_prompt.as_ref().map(|prompt| prompt.sequence);
+    if prompt_seq != state.last_guard_sequence {
+        state.last_guard_sequence = prompt_seq;
+        state.guard_code.clear();
+        state.guard_submitting = false;
+        state.cred_error = None;
+        if prompt_seq.is_some() {
+            state.cred_submitting = false;
+        }
+        // Consume the current snapshot error so a stale value from before the
+        // guard step is never displayed as a fresh guard error.
+        set_observed_error(ui_ctx, snapshot.last_error.clone());
+    }
+    if snapshot.guard_prompt.is_some() {
+        state.cred_submitting = false;
+    } else {
+        state.guard_submitting = false;
+    }
+
+    // --- Edge-triggered Core errors ---
+    let current_error = snapshot.last_error.clone();
+    let observed_error = observed_error(ui_ctx);
+    let mut fresh_error = false;
+    if current_error != observed_error {
+        set_observed_error(ui_ctx, current_error.clone());
+        if let Some(error) = current_error.as_deref() {
+            fresh_error = true;
+            state.cred_submitting = false;
+            state.guard_submitting = false;
+            state.connecting_local = false;
+            state.qr_starting = false;
+            if state.active_tab == AuthTab::Credentials || snapshot.guard_prompt.is_some() {
+                state.cred_error = Some(error.to_string());
+            } else if state.active_tab == AuthTab::Local {
+                state.local_error = Some(error.to_string());
+            }
+        }
+    }
+
     // --- QR texture lifecycle ---
     let active_url = if state.active_tab == AuthTab::Qr {
         match snapshot.qr_state.as_ref() {
@@ -185,73 +357,83 @@ pub fn sync_from_snapshot(state: &mut SignInState, snapshot: &AppState, ui_ctx: 
         }
     }
 
+    // --- QR terminal retention, suppression and auto-start bookkeeping ---
+    if state.active_tab == AuthTab::Qr {
+        match snapshot.qr_state.as_ref() {
+            Some(QrLoginState::Waiting { .. }) | Some(QrLoginState::Scanned { .. }) => {
+                // A new/active session clears terminal recovery state and lets
+                // future terminal transitions suppress auto-start again.
+                set_qr_terminal_display(ui_ctx, None);
+                set_qr_suppressed(ui_ctx, false);
+                clear_qr_cancelled(ui_ctx);
+            }
+            Some(QrLoginState::Expired { message }) => {
+                set_qr_terminal_display(ui_ctx, Some(QrTerminalDisplay::Expired(message.clone())));
+                set_qr_suppressed(ui_ctx, true);
+            }
+            Some(QrLoginState::Error { message }) => {
+                set_qr_terminal_display(ui_ctx, Some(QrTerminalDisplay::Error(message.clone())));
+                set_qr_suppressed(ui_ctx, true);
+            }
+            Some(QrLoginState::Approved { .. }) => {
+                set_qr_terminal_display(ui_ctx, Some(QrTerminalDisplay::Approved));
+                set_qr_suppressed(ui_ctx, true);
+            }
+            None => {
+                match qr_terminal_display(ui_ctx) {
+                    Some(QrTerminalDisplay::Expired(_)) | Some(QrTerminalDisplay::Error(_)) => {
+                        // Keep the terminal message and block auto-start so
+                        // the user sees the regenerable expired/error state
+                        // even after Core clears qr_state.
+                        set_qr_suppressed(ui_ctx, true);
+                    }
+                    Some(QrTerminalDisplay::Approved) => {
+                        // An approved-but-cleared session with no active
+                        // account is no longer recoverable; allow a fresh
+                        // start instead of showing a permanent "loading".
+                        set_qr_terminal_display(ui_ctx, None);
+                        set_qr_suppressed(ui_ctx, false);
+                    }
+                    None => {
+                        if !state.qr_starting {
+                            set_qr_suppressed(ui_ctx, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if state.active_tab != AuthTab::Qr {
         state.qr_starting = false;
     } else if state.qr_starting {
         let has_qr_state = snapshot.qr_session_id.is_some() || snapshot.qr_state.is_some();
-        if has_qr_state || snapshot.last_error.is_some() {
+        if has_qr_state || fresh_error {
             state.qr_starting = false;
         }
     }
 
-    // --- Errors surfaced by Core ---
-    let was_submitting = state.cred_submitting || state.guard_submitting;
-    if let Some(err) = snapshot.last_error.as_deref() {
-        state.cred_submitting = false;
-        state.guard_submitting = false;
-        state.connecting_local = false;
-        if was_submitting
-            || state.active_tab == AuthTab::Credentials
-            || snapshot.guard_prompt.is_some()
-        {
-            state.cred_error = Some(err.to_string());
-        }
-        if state.active_tab == AuthTab::Local || state.local_loading {
-            state.local_error = Some(err.to_string());
-        }
-    }
-
+    // --- Local refresh completion ---
     if state.local_loading {
         let timed_out = ui_ctx
-            .data(|data| data.get_temp::<Instant>(local_refresh_at_id()))
+            .data(|data| {
+                data.get_temp::<Option<Instant>>(local_refresh_at_id())
+                    .flatten()
+            })
             .is_some_and(|at| at.elapsed() >= LOCAL_REFRESH_TIMEOUT);
-        if timed_out || snapshot.last_error.is_some() {
+        let snapshot_changed = ui_ctx
+            .data(|data| {
+                data.get_temp::<Option<LocalRefreshBaseline>>(local_baseline_id())
+                    .flatten()
+            })
+            .is_some_and(|baseline| {
+                baseline.accounts != snapshot.local_accounts
+                    || baseline.installed != snapshot.is_steam_installed
+                    || baseline.running != snapshot.is_steam_running
+            });
+        if timed_out || snapshot_changed || fresh_error {
             state.local_loading = false;
         }
-    }
-
-    // --- Steam Guard prompt bookkeeping ---
-    let prompt_seq = snapshot.guard_prompt.as_ref().map(|prompt| prompt.sequence);
-    if prompt_seq != state.last_guard_sequence {
-        state.last_guard_sequence = prompt_seq;
-        state.guard_code.clear();
-        state.guard_submitting = false;
-        state.cred_error = None;
-        if prompt_seq.is_some() {
-            state.cred_submitting = false;
-        }
-    }
-
-    if snapshot.guard_prompt.is_some() {
-        state.cred_submitting = false;
-    } else {
-        state.guard_submitting = false;
-        if state.last_guard_sequence.is_some() {
-            state.last_guard_sequence = None;
-            state.guard_code.clear();
-        }
-    }
-
-    if snapshot.active_account.is_some() {
-        state.cred_submitting = false;
-        state.guard_submitting = false;
-        state.connecting_local = false;
-        state.cred_error = None;
-        state.local_error = None;
-        state.password.clear();
-        state.guard_code.clear();
-        state.last_guard_sequence = None;
-        state.qr_starting = false;
     }
 }
 
@@ -279,6 +461,26 @@ fn local_selected_id() -> egui::Id {
     egui::Id::unique("usm-signin-local-selected")
 }
 
+fn qr_terminal_id() -> egui::Id {
+    egui::Id::unique("usm-signin-qr-terminal")
+}
+
+fn last_active_id() -> egui::Id {
+    egui::Id::unique("usm-signin-last-active-account")
+}
+
+fn observed_error_id() -> egui::Id {
+    egui::Id::unique("usm-signin-observed-error")
+}
+
+fn last_tab_id() -> egui::Id {
+    egui::Id::unique("usm-signin-last-tab")
+}
+
+fn local_baseline_id() -> egui::Id {
+    egui::Id::unique("usm-signin-local-baseline")
+}
+
 fn qr_is_suppressed(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(qr_suppressed_id()))
         .unwrap_or(false)
@@ -292,6 +494,44 @@ fn clear_qr_cancelled(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove_temp::<String>(qr_cancelled_id()));
 }
 
+fn qr_terminal_display(ctx: &egui::Context) -> Option<QrTerminalDisplay> {
+    ctx.data(|data| {
+        data.get_temp::<Option<QrTerminalDisplay>>(qr_terminal_id())
+            .flatten()
+    })
+}
+
+fn set_qr_terminal_display(ctx: &egui::Context, value: Option<QrTerminalDisplay>) {
+    ctx.data_mut(|data| {
+        data.insert_temp(qr_terminal_id(), value);
+    });
+}
+
+fn observed_error(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|data| data.get_temp::<ObservedError>(observed_error_id()))
+        .and_then(|observed| observed.value)
+}
+
+fn set_observed_error(ctx: &egui::Context, value: Option<String>) {
+    ctx.data_mut(|data| {
+        data.insert_temp(observed_error_id(), ObservedError { value });
+    });
+}
+
+fn reset_sign_in_ui(ctx: &egui::Context, state: &mut SignInState) {
+    *state = SignInState::default();
+    ctx.data_mut(|data| {
+        data.insert_temp(qr_suppressed_id(), false);
+        data.insert_temp(qr_terminal_id(), None::<QrTerminalDisplay>);
+        data.remove_temp::<String>(qr_cancelled_id());
+        data.remove_temp::<String>(local_selected_id());
+        data.insert_temp(local_refreshed_id(), false);
+        data.insert_temp(local_refresh_at_id(), None::<Instant>);
+        data.insert_temp(local_baseline_id(), None::<LocalRefreshBaseline>);
+        data.insert_temp(last_tab_id(), AuthTab::default());
+    });
+}
+
 fn local_refreshed(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(local_refreshed_id()))
         .unwrap_or(false)
@@ -301,10 +541,18 @@ fn set_local_refreshed(ctx: &egui::Context, value: bool) {
     ctx.data_mut(|data| data.insert_temp(local_refreshed_id(), value));
 }
 
-fn mark_local_refresh(ctx: &egui::Context) {
+fn mark_local_refresh(ctx: &egui::Context, snapshot: &AppState) {
     ctx.data_mut(|data| {
         data.insert_temp(local_refreshed_id(), true);
-        data.insert_temp(local_refresh_at_id(), Instant::now());
+        data.insert_temp(local_refresh_at_id(), Some(Instant::now()));
+        data.insert_temp(
+            local_baseline_id(),
+            Some(LocalRefreshBaseline {
+                accounts: snapshot.local_accounts.clone(),
+                installed: snapshot.is_steam_installed,
+                running: snapshot.is_steam_running,
+            }),
+        );
     });
 }
 
@@ -315,6 +563,20 @@ fn local_selected(ctx: &egui::Context) -> String {
 
 fn set_local_selected(ctx: &egui::Context, steam_id: &str) {
     ctx.data_mut(|data| data.insert_temp(local_selected_id(), steam_id.to_string()));
+}
+
+fn clear_local_selected(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_temp::<String>(local_selected_id()));
+}
+
+fn local_can_connect(
+    accounts: &[LocalSteamAccountCandidate],
+    selected: &str,
+    connecting: bool,
+) -> bool {
+    !connecting
+        && !selected.is_empty()
+        && accounts.iter().any(|account| account.steam_id == selected)
 }
 
 /// Send `CancelQrLogin` at most once per session id for this egui context.
@@ -427,6 +689,8 @@ fn render_rail(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
         state.qr_texture = None;
         state.qr_texture_url = None;
         state.qr_starting = false;
+        set_qr_suppressed(env.egui_ctx, false);
+        set_qr_terminal_display(env.egui_ctx, None);
         if let Some(session_id) = env
             .snapshot
             .qr_session_id
@@ -575,29 +839,28 @@ fn handle_tab_change(
     next: AuthTab,
 ) {
     if previous == AuthTab::Qr && next != AuthTab::Qr {
-        let session_id = env
-            .snapshot
-            .qr_session_id
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or_default();
-        if !session_id.is_empty() || state.qr_starting {
-            cancel_qr_once(env.egui_ctx, env.core, session_id);
-        }
         state.qr_texture = None;
         state.qr_texture_url = None;
         state.qr_starting = false;
         set_qr_suppressed(env.egui_ctx, false);
-        clear_qr_cancelled(env.egui_ctx);
+        set_qr_terminal_display(env.egui_ctx, None);
+        // The non-QR cleanup below sends CancelQrLogin once (memoized).
     }
     if previous != AuthTab::Qr && next == AuthTab::Qr {
         set_qr_suppressed(env.egui_ctx, false);
+        set_qr_terminal_display(env.egui_ctx, None);
         clear_qr_cancelled(env.egui_ctx);
+    }
+    if next != AuthTab::Credentials {
+        state.cred_error = None;
+    }
+    if next != AuthTab::Local {
+        state.local_error = None;
+        state.local_loading = false;
+        state.connecting_local = false;
     }
     if previous == AuthTab::Local && next != AuthTab::Local {
         set_local_refreshed(env.egui_ctx, false);
-        state.local_loading = false;
-        state.connecting_local = false;
     }
 }
 
@@ -652,7 +915,7 @@ fn render_local_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
     let snapshot = env.snapshot;
 
     if snapshot.engine_ready && !local_refreshed(env.egui_ctx) {
-        mark_local_refresh(env.egui_ctx);
+        mark_local_refresh(env.egui_ctx, snapshot);
         state.local_loading = true;
         state.local_error = None;
         env.core.send(Command::RefreshLocalAccounts);
@@ -702,7 +965,7 @@ fn render_local_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
             {
                 state.local_loading = true;
                 state.local_error = None;
-                mark_local_refresh(env.egui_ctx);
+                mark_local_refresh(env.egui_ctx, snapshot);
                 env.core.send(Command::RefreshLocalAccounts);
             }
         });
@@ -714,6 +977,8 @@ fn render_local_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
         let mut selected = local_selected(env.egui_ctx);
         let accounts = &snapshot.local_accounts;
         if accounts.is_empty() {
+            selected.clear();
+            clear_local_selected(env.egui_ctx);
             let message = if state.local_loading {
                 t(lang, "common.loading")
             } else {
@@ -785,13 +1050,15 @@ fn render_local_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
             ui.add_space(6.0);
         }
 
-        let can_connect = !selected.is_empty() && !state.connecting_local;
+        let can_connect = local_can_connect(accounts, &selected, state.connecting_local);
         let connect_label = if state.connecting_local {
             t(lang, "common.processing")
         } else {
             t(lang, "signIn.local.connectButton")
         };
-        if widgets::button(ui, &connect_label, ButtonVariant::Primary, can_connect).clicked() {
+        if widgets::button(ui, &connect_label, ButtonVariant::Primary, can_connect).clicked()
+            && can_connect
+        {
             state.connecting_local = true;
             state.local_error = None;
             env.core.send(Command::SelectLocalAccount {
@@ -832,6 +1099,9 @@ fn render_qr_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
         env.core.send(Command::BeginQrLogin);
     }
 
+    let terminal = qr_terminal_display(env.egui_ctx);
+    let panel = resolve_qr_panel(snapshot, state, terminal.as_ref(), lang);
+
     section_frame(ui, tokens, |ui| {
         ui.label(
             RichText::new(t(lang, "signIn.qr.title"))
@@ -845,9 +1115,8 @@ fn render_qr_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
         );
         ui.add_space(8.0);
 
-        let qr_state = snapshot.qr_state.as_ref();
-        match qr_state {
-            Some(QrLoginState::Waiting { .. }) | Some(QrLoginState::Scanned { .. }) => {
+        match &panel {
+            QrPanel::Waiting | QrPanel::Scanned => {
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::splat(QR_DISPLAY_SIZE), Sense::hover());
                 let painter = ui.painter_at(rect);
@@ -861,7 +1130,7 @@ fn render_qr_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
                         Color32::WHITE,
                     );
                 }
-                if matches!(qr_state, Some(QrLoginState::Scanned { .. })) {
+                if matches!(panel, QrPanel::Scanned) {
                     ui.label(
                         RichText::new(t(lang, "signIn.qr.scanned"))
                             .strong()
@@ -871,47 +1140,26 @@ fn render_qr_tab(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignInState) {
                     ui.label(RichText::new(t(lang, "signIn.qr.waiting")).color(tokens.fg_muted));
                 }
             }
-            Some(QrLoginState::Approved { .. }) => {
+            QrPanel::Approved => {
                 ui.label(
                     RichText::new(t(lang, "signIn.qr.approved"))
                         .strong()
                         .color(tokens.success),
                 );
             }
-            Some(QrLoginState::Expired { message }) => {
-                let text = if message.trim().is_empty() {
-                    t(lang, "signIn.qr.expired")
-                } else {
-                    message.clone()
-                };
+            QrPanel::Expired(text) => {
                 ui.label(RichText::new(text).color(tokens.warning));
-                render_regenerate_button(ui, env, state);
             }
-            Some(QrLoginState::Error { message }) => {
-                let text = if message.trim().is_empty() {
-                    snapshot
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| t(lang, "signIn.qr.expired"))
-                } else {
-                    message.clone()
-                };
+            QrPanel::Error(text) => {
                 ui.label(RichText::new(text).color(tokens.danger));
-                render_regenerate_button(ui, env, state);
             }
-            None => {
-                let text = if state.qr_starting || snapshot.qr_session_id.is_some() {
-                    t(lang, "common.loading")
-                } else if let Some(error) = snapshot.last_error.as_deref() {
-                    error.to_string()
-                } else {
-                    t(lang, "common.loading")
-                };
-                ui.label(RichText::new(text).color(tokens.fg_muted));
-                if snapshot.last_error.is_some() && !state.qr_starting {
-                    render_regenerate_button(ui, env, state);
-                }
+            QrPanel::Loading => {
+                ui.label(RichText::new(t(lang, "common.loading")).color(tokens.fg_muted));
             }
+        }
+
+        if qr_panel_shows_regenerate(&panel) {
+            render_regenerate_button(ui, env, state);
         }
     });
 }
@@ -929,6 +1177,14 @@ fn render_regenerate_button(ui: &mut Ui, env: &SignInEnv<'_>, state: &mut SignIn
     }
 }
 
+fn prepare_qr_regenerate(egui_ctx: &egui::Context, state: &mut SignInState) {
+    state.qr_texture = None;
+    state.qr_texture_url = None;
+    state.qr_starting = true;
+    set_qr_suppressed(egui_ctx, false);
+    set_qr_terminal_display(egui_ctx, None);
+}
+
 fn regenerate_qr(env: &SignInEnv<'_>, state: &mut SignInState) {
     let old_session = env
         .snapshot
@@ -940,10 +1196,7 @@ fn regenerate_qr(env: &SignInEnv<'_>, state: &mut SignInState) {
     if !old_session.is_empty() {
         cancel_qr_once(env.egui_ctx, env.core, &old_session);
     }
-    state.qr_texture = None;
-    state.qr_texture_url = None;
-    state.qr_starting = true;
-    set_qr_suppressed(env.egui_ctx, true);
+    prepare_qr_regenerate(env.egui_ctx, state);
     env.core.send(Command::BeginQrLogin);
 }
 
@@ -1554,6 +1807,375 @@ mod tests {
         assert!(state.password.is_empty());
         assert!(!state.cred_submitting);
         assert!(state.cred_error.is_none());
+    }
+
+    #[test]
+    fn expired_terminal_survives_snapshot_clear_and_offers_regenerate() {
+        let (dir, core) = spawn_core();
+        let ctx = egui::Context::default();
+        let theme = get_theme("default");
+        apply_theme(&ctx, theme, false);
+        apply_font(&ctx, "be-vietnam-pro");
+
+        let mut state = SignInState::default();
+        let expired = AppState {
+            engine_ready: false,
+            qr_state: Some(QrLoginState::Expired {
+                message: "QR challenge expired for security.".to_string(),
+            }),
+            ..AppState::default()
+        };
+        render_sign_in(
+            &ctx,
+            &core,
+            dir.path(),
+            &expired,
+            &mut state,
+            Language::En,
+            1,
+        );
+        assert_eq!(
+            qr_terminal_display(&ctx),
+            Some(QrTerminalDisplay::Expired(
+                "QR challenge expired for security.".to_string()
+            ))
+        );
+        assert!(qr_is_suppressed(&ctx));
+
+        // Core clears qr_session_id/qr_state after CancelQrLogin: the view
+        // must keep showing the expired state with a regenerate action, not a
+        // permanent loading state.
+        let cleared = AppState {
+            engine_ready: false,
+            ..AppState::default()
+        };
+        render_sign_in(
+            &ctx,
+            &core,
+            dir.path(),
+            &cleared,
+            &mut state,
+            Language::En,
+            1,
+        );
+        let terminal = qr_terminal_display(&ctx);
+        let panel = resolve_qr_panel(&cleared, &state, terminal.as_ref(), Language::En);
+        assert_eq!(
+            panel,
+            QrPanel::Expired("QR challenge expired for security.".to_string())
+        );
+        assert!(qr_panel_shows_regenerate(&panel));
+        assert!(qr_is_suppressed(&ctx));
+
+        // Regenerating clears suppression/terminal state and enters pending.
+        prepare_qr_regenerate(&ctx, &mut state);
+        assert!(!qr_is_suppressed(&ctx));
+        assert!(qr_terminal_display(&ctx).is_none());
+        assert!(state.qr_starting);
+        let pending_panel = resolve_qr_panel(
+            &cleared,
+            &state,
+            qr_terminal_display(&ctx).as_ref(),
+            Language::En,
+        );
+        assert_eq!(pending_panel, QrPanel::Loading);
+        shutdown_core(core);
+    }
+
+    #[test]
+    fn error_terminal_is_retained_after_snapshot_clear() {
+        let ctx = egui::Context::default();
+        let mut state = SignInState::default();
+        let errored = AppState {
+            qr_session_id: Some("session-e".to_string()),
+            qr_state: Some(QrLoginState::Error {
+                message: "cannot connect".to_string(),
+            }),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &errored, &ctx);
+        assert_eq!(
+            qr_terminal_display(&ctx),
+            Some(QrTerminalDisplay::Error("cannot connect".to_string()))
+        );
+
+        let cleared = AppState::default();
+        sync_from_snapshot(&mut state, &cleared, &ctx);
+        let terminal = qr_terminal_display(&ctx);
+        let panel = resolve_qr_panel(&cleared, &state, terminal.as_ref(), Language::Vi);
+        assert_eq!(panel, QrPanel::Error("cannot connect".to_string()));
+        assert!(qr_panel_shows_regenerate(&panel));
+        assert!(qr_is_suppressed(&ctx));
+    }
+
+    #[test]
+    fn post_login_clean_snapshot_clears_stale_suppression() {
+        let ctx = egui::Context::default();
+        set_qr_suppressed(&ctx, true);
+        let mut state = SignInState::default();
+        let cleared = AppState {
+            engine_ready: true,
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &cleared, &ctx);
+        assert!(!qr_is_suppressed(&ctx));
+        assert!(qr_should_auto_start(
+            state.active_tab,
+            false,
+            state.qr_starting
+        ));
+    }
+
+    #[test]
+    fn logout_transition_resets_sign_in_state_and_suppression() {
+        let ctx = egui::Context::default();
+        let mut state = SignInState {
+            active_tab: AuthTab::Local,
+            username: "tester".to_string(),
+            password: "secret".to_string(),
+            cred_error: Some("cred error".to_string()),
+            local_error: Some("local error".to_string()),
+            guard_code: "ABCDE".to_string(),
+            local_loading: true,
+            connecting_local: true,
+            ..SignInState::default()
+        };
+        set_qr_suppressed(&ctx, true);
+        set_qr_terminal_display(&ctx, Some(QrTerminalDisplay::Error("qr error".to_string())));
+        set_local_selected(&ctx, "76561198000000001");
+
+        let active = AppState {
+            active_account: Some(sample_account()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &active, &ctx);
+        assert_eq!(state.active_tab, AuthTab::Qr);
+        assert!(state.username.is_empty());
+        assert!(state.password.is_empty());
+        assert!(state.cred_error.is_none());
+        assert!(state.local_error.is_none());
+        assert!(state.guard_code.is_empty());
+        assert!(!state.local_loading);
+        assert!(!state.connecting_local);
+        assert!(!qr_is_suppressed(&ctx));
+        assert!(qr_terminal_display(&ctx).is_none());
+        assert!(local_selected(&ctx).is_empty());
+
+        // Dirty the UI again, then observe the Some -> None logout transition.
+        state.active_tab = AuthTab::Credentials;
+        state.password = "again".to_string();
+        state.cred_error = Some("old".to_string());
+        set_qr_suppressed(&ctx, true);
+        set_qr_terminal_display(
+            &ctx,
+            Some(QrTerminalDisplay::Expired("expired".to_string())),
+        );
+        set_local_selected(&ctx, "stale");
+
+        let logged_out = AppState::default();
+        sync_from_snapshot(&mut state, &logged_out, &ctx);
+        assert_eq!(state.active_tab, AuthTab::Qr);
+        assert!(state.password.is_empty());
+        assert!(state.cred_error.is_none());
+        assert!(state.local_error.is_none());
+        assert!(!qr_is_suppressed(&ctx));
+        assert!(qr_terminal_display(&ctx).is_none());
+        assert!(local_selected(&ctx).is_empty());
+    }
+
+    #[test]
+    fn stale_last_error_is_edge_triggered() {
+        let ctx = egui::Context::default();
+        let mut state = SignInState {
+            active_tab: AuthTab::Credentials,
+            ..SignInState::default()
+        };
+        let old_error = AppState {
+            last_error: Some("Invalid credentials".to_string()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &old_error, &ctx);
+        assert_eq!(state.cred_error.as_deref(), Some("Invalid credentials"));
+
+        // User submits a new attempt: displayed error clears and submitting
+        // starts. The unchanged snapshot last_error must not reset it.
+        state.cred_submitting = true;
+        state.cred_error = None;
+        for _ in 0..3 {
+            sync_from_snapshot(&mut state, &old_error, &ctx);
+            assert!(
+                state.cred_submitting,
+                "stale last_error must not reset cred_submitting"
+            );
+            assert!(
+                state.cred_error.is_none(),
+                "cleared error must not be re-read from the same snapshot error"
+            );
+        }
+
+        // A changed/new error is a fresh edge and resets submitting once.
+        let new_error = AppState {
+            last_error: Some("Steam rate limit exceeded".to_string()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &new_error, &ctx);
+        assert!(!state.cred_submitting);
+        assert_eq!(
+            state.cred_error.as_deref(),
+            Some("Steam rate limit exceeded")
+        );
+    }
+
+    #[test]
+    fn guard_transition_does_not_redisplay_old_error() {
+        let ctx = egui::Context::default();
+        let mut state = SignInState {
+            active_tab: AuthTab::Credentials,
+            ..SignInState::default()
+        };
+        let old_error = AppState {
+            last_error: Some("old login error".to_string()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &old_error, &ctx);
+        assert_eq!(state.cred_error.as_deref(), Some("old login error"));
+
+        let guard_prompt = AppState {
+            guard_prompt: Some(GuardPrompt {
+                guard_kind: "device_code".to_string(),
+                hint: None,
+                sequence: 1,
+            }),
+            guard_pending_id: Some("pending-1".to_string()),
+            last_error: Some("old login error".to_string()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &guard_prompt, &ctx);
+        assert_eq!(state.last_guard_sequence, Some(1));
+        assert!(state.cred_error.is_none());
+        assert!(state.guard_code.is_empty());
+
+        // Subsequent frames keep the stale snapshot error cleared.
+        sync_from_snapshot(&mut state, &guard_prompt, &ctx);
+        assert!(state.cred_error.is_none());
+    }
+
+    #[test]
+    fn switching_tabs_does_not_show_stale_error() {
+        let ctx = egui::Context::default();
+        let mut state = SignInState {
+            active_tab: AuthTab::Credentials,
+            ..SignInState::default()
+        };
+        let cred_error = AppState {
+            last_error: Some("credential failure".to_string()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &cred_error, &ctx);
+        assert_eq!(state.cred_error.as_deref(), Some("credential failure"));
+
+        state.active_tab = AuthTab::Local;
+        let cleared = AppState::default();
+        sync_from_snapshot(&mut state, &cleared, &ctx);
+        assert!(state.cred_error.is_none());
+        assert!(state.local_error.is_none());
+
+        let local_error = AppState {
+            last_error: Some("local failure".to_string()),
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &local_error, &ctx);
+        assert_eq!(state.local_error.as_deref(), Some("local failure"));
+        assert!(state.cred_error.is_none());
+
+        state.active_tab = AuthTab::Credentials;
+        sync_from_snapshot(&mut state, &local_error, &ctx);
+        assert!(state.local_error.is_none());
+        assert!(state.cred_error.is_none());
+    }
+
+    #[test]
+    fn local_connect_disabled_for_stale_selection_when_empty() {
+        let fixture = LocalSteamAccountCandidate {
+            steam_id: "76561198000000001".to_string(),
+            account_name: "recent".to_string(),
+            persona_name: "Recent".to_string(),
+            avatar_url: None,
+            most_recent: true,
+            timestamp: 1_700_000_000,
+        };
+        let fixtures = std::slice::from_ref(&fixture);
+        assert!(local_can_connect(fixtures, &fixture.steam_id, false));
+        assert!(!local_can_connect(fixtures, "76561198000000009", false));
+        assert!(!local_can_connect(&[], &fixture.steam_id, false));
+
+        let (dir, core) = spawn_core();
+        let ctx = egui::Context::default();
+        let theme = get_theme("default");
+        apply_theme(&ctx, theme, false);
+        apply_font(&ctx, "be-vietnam-pro");
+        set_local_selected(&ctx, "stale-selection");
+
+        let snapshot = AppState {
+            engine_ready: false,
+            local_accounts: Vec::new(),
+            ..AppState::default()
+        };
+        let mut state = SignInState {
+            active_tab: AuthTab::Local,
+            ..SignInState::default()
+        };
+        render_sign_in(
+            &ctx,
+            &core,
+            dir.path(),
+            &snapshot,
+            &mut state,
+            Language::En,
+            1,
+        );
+        assert!(local_selected(&ctx).is_empty());
+        assert!(!state.connecting_local);
+        assert!(!local_can_connect(
+            &snapshot.local_accounts,
+            "stale-selection",
+            false
+        ));
+        shutdown_core(core);
+    }
+
+    #[test]
+    fn local_loading_clears_when_snapshot_changes() {
+        let ctx = egui::Context::default();
+        let before = AppState {
+            is_steam_installed: true,
+            is_steam_running: true,
+            ..AppState::default()
+        };
+        let mut state = SignInState {
+            active_tab: AuthTab::Local,
+            local_loading: true,
+            ..SignInState::default()
+        };
+        mark_local_refresh(&ctx, &before);
+        sync_from_snapshot(&mut state, &before, &ctx);
+        assert!(state.local_loading);
+
+        let after = AppState {
+            is_steam_installed: true,
+            is_steam_running: true,
+            local_accounts: vec![LocalSteamAccountCandidate {
+                steam_id: "76561198000000001".to_string(),
+                account_name: "recent".to_string(),
+                persona_name: "Recent".to_string(),
+                avatar_url: None,
+                most_recent: true,
+                timestamp: 1_700_000_000,
+            }],
+            ..AppState::default()
+        };
+        sync_from_snapshot(&mut state, &after, &ctx);
+        assert!(!state.local_loading);
     }
 
     #[test]
