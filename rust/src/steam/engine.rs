@@ -33,6 +33,8 @@ use crate::models::{normalize_persona_state, AccountProfile, AUTH_MODE_LOCAL, AU
 use crate::services::local_steam::LocalSteam;
 use crate::storage::{Storage, StorageError};
 
+use super::credentials::GuardSession;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const LOGON_TIMEOUT: Duration = Duration::from_secs(20);
 const QR_DEADLINE: Duration = Duration::from_secs(180);
@@ -160,15 +162,15 @@ enum LogonSignal {
 }
 
 /// A oneshot sender slot that can be consumed from an `Fn` callback.
-struct SharedSender<T>(Mutex<Option<oneshot::Sender<T>>>);
+pub(crate) struct SharedSender<T>(Mutex<Option<oneshot::Sender<T>>>);
 
 impl<T> SharedSender<T> {
-    fn new() -> (Self, oneshot::Receiver<T>) {
+    pub(crate) fn new() -> (Self, oneshot::Receiver<T>) {
         let (sender, receiver) = oneshot::channel();
         (Self(Mutex::new(Some(sender))), receiver)
     }
 
-    fn send(&self, value: T) {
+    pub(crate) fn send(&self, value: T) {
         let sender = self
             .0
             .lock()
@@ -310,6 +312,7 @@ pub struct SteamEngine {
     local_steam: Arc<LocalSteam>,
     session_gate: AsyncMutex<()>,
     qr_sessions: Mutex<HashMap<String, QrCtx>>,
+    pub(crate) pending_guards: Mutex<HashMap<String, Arc<GuardSession>>>,
     state: Mutex<EngineState>,
     shutting_down: AtomicBool,
     reconnect_in_flight: AtomicBool,
@@ -323,6 +326,7 @@ impl SteamEngine {
             local_steam,
             session_gate: AsyncMutex::new(()),
             qr_sessions: Mutex::new(HashMap::new()),
+            pending_guards: Mutex::new(HashMap::new()),
             state: Mutex::new(EngineState {
                 active_account: None,
                 session: None,
@@ -1427,6 +1431,17 @@ impl SteamEngine {
             dispose_qr_ctx(ctx).await;
         }
 
+        let guard_sessions: Vec<Arc<GuardSession>> = {
+            let mut guards = self
+                .pending_guards
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guards.drain().map(|(_, session)| session).collect()
+        };
+        for session in guard_sessions {
+            super::credentials::dispose_guard_session(&session).await;
+        }
+
         let _gate = self.session_gate.lock().await;
         self.teardown_session().await;
         let mut state = self.lock_state();
@@ -1672,7 +1687,7 @@ pub fn translate_auth_error(result: EResult, fallback: &str) -> String {
     }
 }
 
-fn auth_result_from_steam_error(error: &SteamError) -> Option<EResult> {
+pub(crate) fn auth_result_from_steam_error(error: &SteamError) -> Option<EResult> {
     match error {
         SteamError::Authentication(message) => {
             let marker = " with result ";
