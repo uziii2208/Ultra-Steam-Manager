@@ -47,6 +47,8 @@ pub struct AppState {
     pub sam_loading: bool,
     pub sam_commit_seq: u64,
     pub sam_result_ok: Option<bool>,
+    /// App id the latest SAM commit/reset result belongs to.
+    pub sam_result_app_id: Option<i32>,
     pub local_accounts: Vec<LocalSteamAccountCandidate>,
     pub qr_session_id: Option<String>,
     pub qr_state: Option<QrLoginState>,
@@ -87,6 +89,7 @@ impl Default for AppState {
             sam_loading: false,
             sam_commit_seq: 0,
             sam_result_ok: None,
+            sam_result_app_id: None,
             local_accounts: Vec::new(),
             qr_session_id: None,
             qr_state: None,

@@ -5,19 +5,20 @@
 //! user confirms a commit back to Core.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::hash::{Hash, Hasher};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 
 use crate::app::{Command, CoreHandle};
 use crate::models::{AchievementItem, GameSamData, StatItem};
-use crate::services::search::{filter_achievements, normalize_vietnamese};
+use crate::services::search::{natural_cmp_chars, normalize_vietnamese, score_achievement};
 use crate::ui::i18n::{t, tf, Language};
 use crate::ui::images::{url_hash, ImageKey, ImageSource};
 use crate::ui::texture_cache::TextureCache;
 use crate::ui::views::free_games::format_unix_date;
-use crate::ui::views::{SamTarget, ViewCtx};
+use crate::ui::views::ViewCtx;
 use crate::ui::widgets::{
     self, button, confirm_modal, game_artwork, progress_ring, search_input, select_dropdown, tabs,
     ButtonVariant,
@@ -131,6 +132,16 @@ pub enum SamConfirm {
     Commit,
 }
 
+/// Cache key for the derived filtered/sorted achievement indices.
+#[derive(PartialEq, Eq)]
+struct AchievementCacheKey {
+    data_hash: u64,
+    query: String,
+    filter: SamFilter,
+    sort: SamSort,
+    pending_hash: u64,
+}
+
 /// UI-local state for the SAM overlay.
 #[derive(Default)]
 pub struct SamState {
@@ -149,13 +160,8 @@ pub struct SamState {
     pub last_snapshot_source: Option<String>,
     /// `sam_commit_seq` observed when the current commit was sent.
     pub last_commit_seq: u64,
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    cache_key: Option<AchievementCacheKey>,
+    cache_indices: Vec<usize>,
 }
 
 /// Effective achieved state after applying local pending changes.
@@ -264,52 +270,178 @@ pub fn pending_achievement_ids(data: &GameSamData, state: &SamState) -> (Vec<Str
     (unlock_ids, lock_ids)
 }
 
-fn compare_vi_names(a: &str, b: &str) -> Ordering {
-    let na = normalize_vietnamese(a);
-    let nb = normalize_vietnamese(b);
-    natural_cmp(&na, &nb)
+/// Number of staged achievement changes, without cloning achievement ids.
+fn pending_achievement_count(data: &GameSamData, state: &SamState) -> usize {
+    data.achievements
+        .iter()
+        .filter(|ach| {
+            !ach.protected_by_server
+                && (state.pending_unlock.contains(&ach.id) || state.pending_lock.contains(&ach.id))
+        })
+        .count()
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    while ai < ac.len() && bi < bc.len() {
-        let ad = ac[ai].is_ascii_digit();
-        let bd = bc[bi].is_ascii_digit();
-        if ad && bd {
-            let a_start = ai;
-            while ai < ac.len() && ac[ai].is_ascii_digit() {
-                ai += 1;
+/// Build the full commit payload (achievements + stats) regardless of tab so
+/// saving from the Stats tab never silently drops staged achievements.
+fn commit_payload(
+    data: &GameSamData,
+    state: &SamState,
+) -> (Vec<String>, Vec<String>, Vec<(String, f64)>) {
+    let (unlock_ids, lock_ids) = pending_achievement_ids(data, state);
+    let stat_updates = changed_stats(data, &state.stats_draft);
+    (unlock_ids, lock_ids, stat_updates)
+}
+
+fn sam_data_fingerprint(data: &GameSamData) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.app_id.hash(&mut hasher);
+    data.game_name.hash(&mut hasher);
+    data.source.hash(&mut hasher);
+    data.achievements.len().hash(&mut hasher);
+    for item in &data.achievements {
+        item.id.hash(&mut hasher);
+        item.name.hash(&mut hasher);
+        item.description.hash(&mut hasher);
+        item.achieved.hash(&mut hasher);
+        item.global_percent.map(f64::to_bits).hash(&mut hasher);
+        item.hidden.hash(&mut hasher);
+        item.protected_by_server.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn pending_state_hash(unlock: &HashSet<String>, lock: &HashSet<String>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    0u8.hash(&mut hasher);
+    unlock.len().hash(&mut hasher);
+    for id in unlock {
+        id.hash(&mut hasher);
+    }
+    1u8.hash(&mut hasher);
+    lock.len().hash(&mut hasher);
+    for id in lock {
+        id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn invalidate_achievement_cache(state: &mut SamState) {
+    state.cache_key = None;
+    state.cache_indices.clear();
+}
+
+fn filtered_sorted_achievement_indices(
+    data: &GameSamData,
+    query: &str,
+    filter: SamFilter,
+    sort: SamSort,
+    pending_unlock: &HashSet<String>,
+    pending_lock: &HashSet<String>,
+) -> Vec<usize> {
+    let query_active = !normalize_vietnamese(query).is_empty();
+    let mut indices: Vec<usize> = if query_active {
+        let mut scored: Vec<(usize, i32)> = data
+            .achievements
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                score_achievement(query, &item.id, &item.name, &item.description)
+                    .map(|score| (idx, score))
+            })
+            .collect();
+        scored.sort_by_key(|(_, score)| *score);
+        scored.into_iter().map(|(idx, _)| idx).collect()
+    } else {
+        (0..data.achievements.len()).collect()
+    };
+
+    indices.retain(|&idx| {
+        let item = &data.achievements[idx];
+        match filter {
+            SamFilter::All => true,
+            SamFilter::Unlocked => {
+                effective_achieved(item.achieved, pending_unlock, pending_lock, &item.id)
             }
-            let b_start = bi;
-            while bi < bc.len() && bc[bi].is_ascii_digit() {
-                bi += 1;
+            SamFilter::Locked => {
+                !effective_achieved(item.achieved, pending_unlock, pending_lock, &item.id)
             }
-            let a_num: String = ac[a_start..ai].iter().collect();
-            let b_num: String = bc[b_start..bi].iter().collect();
-            let a_trim = a_num.trim_start_matches('0');
-            let b_trim = b_num.trim_start_matches('0');
-            let ord = a_trim
-                .len()
-                .cmp(&b_trim.len())
-                .then_with(|| a_trim.cmp(b_trim))
-                .then_with(|| a_num.len().cmp(&b_num.len()));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        } else {
-            if ac[ai] != bc[bi] {
-                return ac[ai].cmp(&bc[bi]);
-            }
-            ai += 1;
-            bi += 1;
+            SamFilter::Hidden => item.hidden,
+        }
+    });
+
+    if query_active {
+        return indices;
+    }
+
+    match sort {
+        SamSort::Default => {}
+        SamSort::RarityAsc => indices.sort_by(|&ia, &ib| {
+            let av = data.achievements[ia].global_percent.unwrap_or(100.0);
+            let bv = data.achievements[ib].global_percent.unwrap_or(100.0);
+            av.partial_cmp(&bv).unwrap_or(Ordering::Equal)
+        }),
+        SamSort::RarityDesc => indices.sort_by(|&ia, &ib| {
+            let av = data.achievements[ia].global_percent.unwrap_or(0.0);
+            let bv = data.achievements[ib].global_percent.unwrap_or(0.0);
+            bv.partial_cmp(&av).unwrap_or(Ordering::Equal)
+        }),
+        SamSort::UnlockedFirst => indices.sort_by(|&ia, &ib| {
+            let a = &data.achievements[ia];
+            let b = &data.achievements[ib];
+            let ae = effective_achieved(a.achieved, pending_unlock, pending_lock, &a.id);
+            let be = effective_achieved(b.achieved, pending_unlock, pending_lock, &b.id);
+            be.cmp(&ae)
+        }),
+        SamSort::LockedFirst => indices.sort_by(|&ia, &ib| {
+            let a = &data.achievements[ia];
+            let b = &data.achievements[ib];
+            let ae = effective_achieved(a.achieved, pending_unlock, pending_lock, &a.id);
+            let be = effective_achieved(b.achieved, pending_unlock, pending_lock, &b.id);
+            ae.cmp(&be)
+        }),
+        SamSort::Name => {
+            let keys: Vec<Vec<char>> = data
+                .achievements
+                .iter()
+                .map(|item| normalize_vietnamese(&item.name).chars().collect())
+                .collect();
+            indices.sort_by(|&ia, &ib| natural_cmp_chars(&keys[ia], &keys[ib]));
         }
     }
-    ac.len()
-        .saturating_sub(ai)
-        .cmp(&bc.len().saturating_sub(bi))
+    indices
+}
+
+/// Compute (and cache) the filtered/sorted achievement indices for one frame.
+fn ensure_achievement_cache(state: &mut SamState, data: &GameSamData) {
+    let data_hash = sam_data_fingerprint(data);
+    let pending_hash = pending_state_hash(&state.pending_unlock, &state.pending_lock);
+    let cache_valid = state.cache_key.as_ref().is_some_and(|key| {
+        key.data_hash == data_hash
+            && key.filter == state.filter
+            && key.sort == state.sort
+            && key.query == state.query
+            && key.pending_hash == pending_hash
+    });
+    if cache_valid {
+        return;
+    }
+    let indices = filtered_sorted_achievement_indices(
+        data,
+        &state.query,
+        state.filter,
+        state.sort,
+        &state.pending_unlock,
+        &state.pending_lock,
+    );
+    let key = AchievementCacheKey {
+        data_hash,
+        query: state.query.clone(),
+        filter: state.filter,
+        sort: state.sort,
+        pending_hash,
+    };
+    state.cache_indices = indices;
+    state.cache_key = Some(key);
 }
 
 /// Filter, search and sort achievements following the TS overlay semantics.
@@ -318,79 +450,35 @@ pub fn filtered_sorted_achievements<'a>(
     state: &SamState,
     _now_ms: i64,
 ) -> Vec<&'a AchievementItem> {
-    let query_active = !normalize_vietnamese(&state.query).is_empty();
-    let mut items: Vec<&AchievementItem> = if query_active {
-        filter_achievements(&state.query, &data.achievements)
-    } else {
-        data.achievements.iter().collect()
-    };
+    filtered_sorted_achievement_indices(
+        data,
+        &state.query,
+        state.filter,
+        state.sort,
+        &state.pending_unlock,
+        &state.pending_lock,
+    )
+    .into_iter()
+    .map(|idx| &data.achievements[idx])
+    .collect()
+}
 
-    items.retain(|item| match state.filter {
-        SamFilter::All => true,
-        SamFilter::Unlocked => effective_achieved(
-            item.achieved,
-            &state.pending_unlock,
-            &state.pending_lock,
-            &item.id,
-        ),
-        SamFilter::Locked => !effective_achieved(
-            item.achieved,
-            &state.pending_unlock,
-            &state.pending_lock,
-            &item.id,
-        ),
-        SamFilter::Hidden => item.hidden,
-    });
-
-    if query_active {
-        return items;
+fn validated_stat_change(stat: &StatItem, draft: &HashMap<String, String>) -> Option<f64> {
+    if stat.protected_by_server {
+        return None;
     }
-
-    match state.sort {
-        SamSort::Default => {}
-        SamSort::RarityAsc => items.sort_by(|a, b| {
-            let av = a.global_percent.unwrap_or(100.0);
-            let bv = b.global_percent.unwrap_or(100.0);
-            av.partial_cmp(&bv).unwrap_or(Ordering::Equal)
-        }),
-        SamSort::RarityDesc => items.sort_by(|a, b| {
-            let av = a.global_percent.unwrap_or(0.0);
-            let bv = b.global_percent.unwrap_or(0.0);
-            bv.partial_cmp(&av).unwrap_or(Ordering::Equal)
-        }),
-        SamSort::UnlockedFirst => items.sort_by(|a, b| {
-            let ae = effective_achieved(
-                a.achieved,
-                &state.pending_unlock,
-                &state.pending_lock,
-                &a.id,
-            );
-            let be = effective_achieved(
-                b.achieved,
-                &state.pending_unlock,
-                &state.pending_lock,
-                &b.id,
-            );
-            be.cmp(&ae)
-        }),
-        SamSort::LockedFirst => items.sort_by(|a, b| {
-            let ae = effective_achieved(
-                a.achieved,
-                &state.pending_unlock,
-                &state.pending_lock,
-                &a.id,
-            );
-            let be = effective_achieved(
-                b.achieved,
-                &state.pending_unlock,
-                &state.pending_lock,
-                &b.id,
-            );
-            ae.cmp(&be)
-        }),
-        SamSort::Name => items.sort_by(|a, b| compare_vi_names(&a.name, &b.name)),
+    let raw = draft.get(&stat.id)?;
+    let parsed = raw.trim().parse::<f64>().ok()?;
+    if !parsed.is_finite() {
+        return None;
     }
-    items
+    if stat.increment_only && parsed < stat.value {
+        return None;
+    }
+    if (parsed - stat.value).abs() < 1e-6 {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// Stat changes ready to commit. Skips protected stats, invalid or unchanged
@@ -398,27 +486,19 @@ pub fn filtered_sorted_achievements<'a>(
 pub fn changed_stats(data: &GameSamData, draft: &HashMap<String, String>) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     for stat in &data.stats {
-        if stat.protected_by_server {
-            continue;
+        if let Some(parsed) = validated_stat_change(stat, draft) {
+            out.push((stat.id.clone(), parsed));
         }
-        let Some(raw) = draft.get(&stat.id) else {
-            continue;
-        };
-        let Ok(parsed) = raw.trim().parse::<f64>() else {
-            continue;
-        };
-        if !parsed.is_finite() {
-            continue;
-        }
-        if stat.increment_only && parsed < stat.value {
-            continue;
-        }
-        if (parsed - stat.value).abs() < 1e-6 {
-            continue;
-        }
-        out.push((stat.id.clone(), parsed));
     }
     out
+}
+
+/// Number of valid stat changes without cloning stat ids.
+fn changed_stats_count(data: &GameSamData, draft: &HashMap<String, String>) -> usize {
+    data.stats
+        .iter()
+        .filter(|stat| validated_stat_change(stat, draft).is_some())
+        .count()
 }
 
 /// Reset staged state when the overlay switches to another game.
@@ -437,6 +517,7 @@ pub fn reset_on_game_change(state: &mut SamState, app_id: i32) {
     state.committing = false;
     state.last_commit_seq = 0;
     state.last_snapshot_source = None;
+    invalidate_achievement_cache(state);
 }
 
 fn source_label(lang: Language, source: &str) -> String {
@@ -502,6 +583,7 @@ fn close_sam(ctx: &mut ViewCtx<'_>, state: &mut SamState) {
     state.confirm = None;
     state.committing = false;
     state.last_snapshot_source = None;
+    invalidate_achievement_cache(state);
     *ctx.open_sam = None;
 }
 
@@ -741,120 +823,123 @@ fn render_stats_tab(ui: &mut egui::Ui, state: &mut SamState, data: &GameSamData,
     });
     ui.separator();
 
-    let draft = state.stats_draft.clone();
     let stats = &data.stats;
     let mut draft_action: Option<(String, String)> = None;
-    egui::ScrollArea::vertical()
-        .id_salt("sam-stats-scroll")
-        .max_height(300.0)
-        .auto_shrink([false, false])
-        .show_rows(ui, 40.0, stats.len(), |ui, row_range| {
-            for index in row_range {
-                let stat: &StatItem = &stats[index];
-                let is_staged = draft.contains_key(&stat.id);
-                let border = if is_staged {
-                    visuals.selection.bg_fill
-                } else {
-                    visuals.widgets.inactive.bg_stroke.color
-                };
-                egui::Frame::new()
-                    .fill(visuals.widgets.inactive.weak_bg_fill)
-                    .stroke(egui::Stroke::new(1.0, border))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [110.0, 24.0],
-                                egui::Label::new(RichText::new(&stat.id).small().monospace()),
-                            );
-                            let name = if stat.name.trim().is_empty() {
-                                stat.id.as_str()
-                            } else {
-                                stat.name.as_str()
-                            };
-                            ui.add_sized(
-                                [190.0, 24.0],
-                                egui::Label::new(RichText::new(name).strong().small()),
-                            );
-                            ui.add_sized(
-                                [60.0, 24.0],
-                                egui::Label::new(RichText::new(&stat.kind).small()),
-                            );
-                            if stat.protected_by_server {
+    {
+        let draft = &state.stats_draft;
+        egui::ScrollArea::vertical()
+            .id_salt("sam-stats-scroll")
+            .max_height(300.0)
+            .auto_shrink([false, false])
+            .show_rows(ui, 40.0, stats.len(), |ui, row_range| {
+                for index in row_range {
+                    let stat: &StatItem = &stats[index];
+                    let is_staged = draft.contains_key(&stat.id);
+                    let border = if is_staged {
+                        visuals.selection.bg_fill
+                    } else {
+                        visuals.widgets.inactive.bg_stroke.color
+                    };
+                    egui::Frame::new()
+                        .fill(visuals.widgets.inactive.weak_bg_fill)
+                        .stroke(egui::Stroke::new(1.0, border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [110.0, 24.0],
+                                    egui::Label::new(RichText::new(&stat.id).small().monospace()),
+                                );
+                                let name = if stat.name.trim().is_empty() {
+                                    stat.id.as_str()
+                                } else {
+                                    stat.name.as_str()
+                                };
+                                ui.add_sized(
+                                    [190.0, 24.0],
+                                    egui::Label::new(RichText::new(name).strong().small()),
+                                );
+                                ui.add_sized(
+                                    [60.0, 24.0],
+                                    egui::Label::new(RichText::new(&stat.kind).small()),
+                                );
+                                if stat.protected_by_server {
+                                    ui.add_sized(
+                                        [130.0, 24.0],
+                                        egui::Label::new(
+                                            RichText::new(format_stat_value(stat.value))
+                                                .monospace()
+                                                .small(),
+                                        ),
+                                    );
+                                } else {
+                                    let mut text = draft
+                                        .get(&stat.id)
+                                        .cloned()
+                                        .unwrap_or_else(|| format_stat_value(stat.value));
+                                    let parsed = text.trim().parse::<f64>().ok();
+                                    let valid = parsed.is_some_and(|value| {
+                                        value.is_finite()
+                                            && !(stat.increment_only && value < stat.value)
+                                    });
+                                    let text_color = if valid {
+                                        visuals.text_color()
+                                    } else {
+                                        visuals.error_fg_color
+                                    };
+                                    let response = ui.add_sized(
+                                        [130.0, 26.0],
+                                        egui::TextEdit::singleline(&mut text)
+                                            .text_color(text_color),
+                                    );
+                                    if response.changed() {
+                                        draft_action = Some((stat.id.clone(), text));
+                                    }
+                                }
                                 ui.add_sized(
                                     [130.0, 24.0],
                                     egui::Label::new(
-                                        RichText::new(format_stat_value(stat.value))
-                                            .monospace()
-                                            .small(),
+                                        RichText::new(if stat.increment_only {
+                                            t(lang, "sam.stats.incrementOnly")
+                                        } else {
+                                            String::new()
+                                        })
+                                        .small()
+                                        .color(visuals.warn_fg_color),
                                     ),
                                 );
-                            } else {
-                                let mut text = draft
-                                    .get(&stat.id)
-                                    .cloned()
-                                    .unwrap_or_else(|| format_stat_value(stat.value));
-                                let parsed = text.trim().parse::<f64>().ok();
-                                let valid = parsed.is_some_and(|value| {
-                                    value.is_finite()
-                                        && !(stat.increment_only && value < stat.value)
-                                });
-                                let text_color = if valid {
-                                    visuals.text_color()
+                                if stat.protected_by_server {
+                                    ui.add_sized(
+                                        [110.0, 24.0],
+                                        egui::Label::new(
+                                            RichText::new(t(lang, "sam.stats.protected"))
+                                                .small()
+                                                .color(visuals.error_fg_color),
+                                        ),
+                                    );
                                 } else {
-                                    visuals.error_fg_color
-                                };
-                                let response = ui.add_sized(
-                                    [130.0, 26.0],
-                                    egui::TextEdit::singleline(&mut text).text_color(text_color),
-                                );
-                                if response.changed() {
-                                    draft_action = Some((stat.id.clone(), text));
+                                    ui.add_sized([110.0, 24.0], egui::Label::new(""));
                                 }
-                            }
-                            ui.add_sized(
-                                [130.0, 24.0],
-                                egui::Label::new(
-                                    RichText::new(if stat.increment_only {
-                                        t(lang, "sam.stats.incrementOnly")
-                                    } else {
-                                        String::new()
-                                    })
-                                    .small()
-                                    .color(visuals.warn_fg_color),
-                                ),
-                            );
-                            if stat.protected_by_server {
-                                ui.add_sized(
-                                    [110.0, 24.0],
-                                    egui::Label::new(
-                                        RichText::new(t(lang, "sam.stats.protected"))
-                                            .small()
-                                            .color(visuals.error_fg_color),
-                                    ),
-                                );
-                            } else {
-                                ui.add_sized([110.0, 24.0], egui::Label::new(""));
-                            }
+                            });
                         });
-                    });
-            }
-        });
+                }
+            });
+    }
 
     if let Some((id, text)) = draft_action {
         state.stats_draft.insert(id, text);
     }
 
-    let stats_changes = changed_stats(data, &state.stats_draft);
+    let stats_changes_count = changed_stats_count(data, &state.stats_draft);
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        if !stats_changes.is_empty() {
+        if stats_changes_count > 0 {
             ui.label(
                 RichText::new(tf(
                     lang,
                     "sam.pendingSummary",
-                    &[("count", &stats_changes.len().to_string())],
+                    &[("count", &stats_changes_count.to_string())],
                 ))
                 .small()
                 .strong(),
@@ -879,7 +964,7 @@ fn render_stats_tab(ui: &mut egui::Ui, state: &mut SamState, data: &GameSamData,
             ui,
             &save_label,
             ButtonVariant::Primary,
-            !stats_changes.is_empty() && !state.committing,
+            stats_changes_count > 0 && !state.committing,
         )
         .clicked()
         {
@@ -958,10 +1043,8 @@ fn draw_sam_body(
         return close_clicked;
     };
 
-    let (unlock_pending, lock_pending) = pending_achievement_ids(data, state);
-    let ach_pending_count = unlock_pending.len() + lock_pending.len();
-    let stats_changes = changed_stats(data, &state.stats_draft);
-    let stats_pending_count = stats_changes.len();
+    let ach_pending_count = pending_achievement_count(data, state);
+    let stats_pending_count = changed_stats_count(data, &state.stats_draft);
     let total_pending = ach_pending_count + stats_pending_count;
 
     let mut unlocked = 0usize;
@@ -1184,55 +1267,60 @@ fn draw_sam_body(
                 });
             }
 
-            let items = filtered_sorted_achievements(data, state, now_ms());
-            if items.is_empty() {
+            ensure_achievement_cache(state, data);
+            let ach_count = state.cache_indices.len();
+            if ach_count == 0 {
                 ui.add_space(24.0);
                 ui.label(RichText::new(t(lang, "games.emptySearchTitle")).weak());
             } else {
-                let selected = state.selected.clone();
-                let revealed = state.revealed_hidden.clone();
-                let pending_unlock = state.pending_unlock.clone();
-                let pending_lock = state.pending_lock.clone();
-                let mut toggle_ach: Option<AchievementItem> = None;
+                let mut toggle_idx: Option<usize> = None;
                 let mut reveal_id: Option<String> = None;
                 let mut select_action: Option<(String, bool)> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("sam-ach-scroll")
-                    .max_height(300.0)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 62.0, items.len(), |ui, row_range| {
-                        for index in row_range {
-                            let item = items[index];
-                            let effective = effective_achieved(
-                                item.achieved,
-                                &pending_unlock,
-                                &pending_lock,
-                                &item.id,
-                            );
-                            let action = render_achievement_row(
-                                ui,
-                                core,
-                                textures,
-                                lang,
-                                item,
-                                effective,
-                                selected.contains(&item.id),
-                                !item.hidden || revealed.contains(&item.id),
-                                disable_tooltips,
-                            );
-                            if action.toggle && toggle_ach.is_none() {
-                                toggle_ach = Some(item.clone());
+                {
+                    let indices = &state.cache_indices;
+                    let selected = &state.selected;
+                    let revealed = &state.revealed_hidden;
+                    let pending_unlock = &state.pending_unlock;
+                    let pending_lock = &state.pending_lock;
+                    egui::ScrollArea::vertical()
+                        .id_salt("sam-ach-scroll")
+                        .max_height(300.0)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 62.0, ach_count, |ui, row_range| {
+                            for index in row_range {
+                                let ach_idx = indices[index];
+                                let item = &data.achievements[ach_idx];
+                                let effective = effective_achieved(
+                                    item.achieved,
+                                    pending_unlock,
+                                    pending_lock,
+                                    &item.id,
+                                );
+                                let action = render_achievement_row(
+                                    ui,
+                                    core,
+                                    textures,
+                                    lang,
+                                    item,
+                                    effective,
+                                    selected.contains(&item.id),
+                                    !item.hidden || revealed.contains(&item.id),
+                                    disable_tooltips,
+                                );
+                                if action.toggle && toggle_idx.is_none() {
+                                    toggle_idx = Some(ach_idx);
+                                }
+                                if action.reveal && reveal_id.is_none() {
+                                    reveal_id = Some(item.id.clone());
+                                }
+                                if let Some(sel) = action.selected {
+                                    select_action = Some((item.id.clone(), sel));
+                                }
                             }
-                            if action.reveal && reveal_id.is_none() {
-                                reveal_id = Some(item.id.clone());
-                            }
-                            if let Some(sel) = action.selected {
-                                select_action = Some((item.id.clone(), sel));
-                            }
-                        }
-                    });
-                if let Some(ach) = toggle_ach {
-                    toggle_pending(state, &ach);
+                        });
+                }
+                if let Some(idx) = toggle_idx {
+                    toggle_pending(state, &data.achievements[idx]);
                 }
                 if let Some(id) = reveal_id {
                     state.revealed_hidden.insert(id);
@@ -1254,31 +1342,49 @@ fn draw_sam_body(
     close_clicked
 }
 
+fn commit_result_matches_app(
+    result_app_id: Option<i32>,
+    snapshot_sam_app_id: Option<i32>,
+    loaded_app_id: i32,
+) -> bool {
+    match result_app_id.or(snapshot_sam_app_id) {
+        Some(app_id) => app_id == loaded_app_id,
+        None => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut SamState) {
     let lang = ctx.lang;
-    let target = if let Some(target) = ctx.open_sam.clone() {
-        target
-    } else if let Some(data) = ctx.state.sam.as_ref() {
-        SamTarget {
-            app_id: data.app_id,
-            name: data.game_name.clone(),
-        }
+    let snapshot = ctx.state;
+    let target = if let Some(target) = ctx.open_sam.as_ref() {
+        (target.app_id, target.name.clone())
+    } else if let Some(data) = snapshot.sam.as_ref() {
+        (data.app_id, data.game_name.clone())
     } else {
         return;
     };
-    let app_id = target.app_id;
-    let commit_seq = ctx.state.sam_commit_seq;
-    let result_ok = ctx.state.sam_result_ok;
+    let app_id = target.0;
+    let commit_seq = snapshot.sam_commit_seq;
+    let result_ok = snapshot.sam_result_ok;
+    let result_app_id = snapshot.sam_result_app_id;
     if state.committing && commit_seq != state.last_commit_seq {
         state.last_commit_seq = commit_seq;
-        state.committing = false;
-        if result_ok == Some(true) {
-            state.pending_unlock.clear();
-            state.pending_lock.clear();
-            state.stats_draft.clear();
-            state.selected.clear();
-            state.confirm = None;
+        let matches_app = commit_result_matches_app(
+            result_app_id,
+            snapshot.sam.as_ref().map(|data| data.app_id),
+            app_id,
+        );
+        if matches_app {
+            state.committing = false;
+            if result_ok == Some(true) {
+                state.pending_unlock.clear();
+                state.pending_lock.clear();
+                state.stats_draft.clear();
+                state.selected.clear();
+                state.confirm = None;
+                invalidate_achievement_cache(state);
+            }
         }
     }
 
@@ -1287,47 +1393,48 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut SamState) {
         ctx.core.send(Command::LoadSam { app_id });
     }
 
-    let sam_data = ctx.state.sam.clone().filter(|data| data.app_id == app_id);
-    if let Some(data) = &sam_data {
+    let sam_data = snapshot.sam.as_ref().filter(|data| data.app_id == app_id);
+    if let Some(data) = sam_data {
         if state.last_snapshot_source.as_deref() != Some(data.source.as_str()) {
             state.last_snapshot_source = Some(data.source.clone());
         }
     }
     let target_name = sam_data
-        .as_ref()
         .map(|data| {
             if data.game_name.trim().is_empty() {
-                target.name.clone()
+                target.1.clone()
             } else {
                 data.game_name.clone()
             }
         })
-        .unwrap_or_else(|| target.name.clone());
-    let loading = ctx.state.sam_loading;
-    let disable_tooltips = ctx.state.preferences.disable_tooltips;
+        .unwrap_or_else(|| target.1.clone());
+    let loading = snapshot.sam_loading;
+    let disable_tooltips = snapshot.preferences.disable_tooltips;
     let core: &CoreHandle = ctx.core;
-    let textures: &mut TextureCache = ctx.textures;
     let egui_ctx = ui.ctx().clone();
 
-    let modal = egui::Modal::new(egui::Id::unique("usm-sam-overlay"))
-        .backdrop_color(Color32::from_black_alpha(150))
-        .frame(sam_modal_frame(&egui_ctx))
-        .show(&egui_ctx, |ui| {
-            ui.set_width(940.0);
-            ui.set_max_height(620.0);
-            draw_sam_body(
-                ui,
-                core,
-                textures,
-                state,
-                sam_data.as_ref(),
-                app_id,
-                &target_name,
-                lang,
-                loading,
-                disable_tooltips,
-            )
-        });
+    let modal = {
+        let textures: &mut TextureCache = ctx.textures;
+        egui::Modal::new(egui::Id::unique("usm-sam-overlay"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(sam_modal_frame(&egui_ctx))
+            .show(&egui_ctx, |ui| {
+                ui.set_width(940.0);
+                ui.set_max_height(620.0);
+                draw_sam_body(
+                    ui,
+                    core,
+                    textures,
+                    state,
+                    sam_data,
+                    app_id,
+                    &target_name,
+                    lang,
+                    loading,
+                    disable_tooltips,
+                )
+            })
+    };
 
     if modal.inner || modal.should_close() {
         close_sam(ctx, state);
@@ -1336,7 +1443,6 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut SamState) {
 
     if let Some(confirm) = state.confirm {
         let game_name = sam_data
-            .as_ref()
             .map(|data| {
                 if data.game_name.trim().is_empty() {
                     target_name.clone()
@@ -1346,21 +1452,12 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut SamState) {
             })
             .unwrap_or_else(|| target_name.clone());
         let stats_update_count = sam_data
-            .as_ref()
-            .map(|data| changed_stats(data, &state.stats_draft).len())
+            .map(|data| changed_stats_count(data, &state.stats_draft))
             .unwrap_or(0);
         let ach_pending_count = sam_data
-            .as_ref()
-            .map(|data| {
-                let (unlock_ids, lock_ids) = pending_achievement_ids(data, state);
-                unlock_ids.len() + lock_ids.len()
-            })
+            .map(|data| pending_achievement_count(data, state))
             .unwrap_or(0);
-        let commit_count = if state.tab == SamTab::Stats {
-            stats_update_count
-        } else {
-            ach_pending_count + stats_update_count
-        };
+        let commit_count = ach_pending_count + stats_update_count;
         let (confirm_id, title_key, body_text) = match confirm {
             SamConfirm::UnlockAll => (
                 "sam-confirm-unlock-all",
@@ -1399,24 +1496,18 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut SamState) {
             Some(true) => {
                 match confirm {
                     SamConfirm::UnlockAll => {
-                        if let Some(data) = sam_data.as_ref() {
+                        if let Some(data) = sam_data {
                             bulk_set_all(state, data, true);
                         }
                     }
                     SamConfirm::LockAll => {
-                        if let Some(data) = sam_data.as_ref() {
+                        if let Some(data) = sam_data {
                             bulk_set_all(state, data, false);
                         }
                     }
                     SamConfirm::Commit => {
-                        if let Some(data) = sam_data.as_ref() {
-                            let stats_only = state.tab == SamTab::Stats;
-                            let (unlock_ids, lock_ids) = if stats_only {
-                                (Vec::new(), Vec::new())
-                            } else {
-                                pending_achievement_ids(data, state)
-                            };
-                            let stat_updates = changed_stats(data, &state.stats_draft);
+                        if let Some(data) = sam_data {
+                            let (unlock_ids, lock_ids, stat_updates) = commit_payload(data, state);
                             if !(unlock_ids.is_empty()
                                 && lock_ids.is_empty()
                                 && stat_updates.is_empty())
@@ -1447,6 +1538,7 @@ mod tests {
     use crate::app::{AppState, CoreConfig};
     use crate::ui::texture_cache::MAX_TEXTURES;
     use crate::ui::theme::get_theme;
+    use crate::ui::views::SamTarget;
     use crate::ui::widgets::ToastStack;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1928,6 +2020,7 @@ mod tests {
         sam_state.last_commit_seq = 0;
         snapshot.sam_commit_seq = 1;
         snapshot.sam_result_ok = Some(true);
+        snapshot.sam_result_app_id = Some(730);
         let mut open_sam = Some(SamTarget {
             app_id: 730,
             name: "Test Game".to_string(),
@@ -1958,6 +2051,173 @@ mod tests {
         assert!(sam_state.pending_unlock.is_empty());
         assert!(sam_state.selected.is_empty());
         assert!(sam_state.stats_draft.is_empty());
+
+        let mut core = core;
+        core.shutdown(Duration::from_secs(2));
+    }
+
+    fn cached_ids(state: &SamState, data: &GameSamData) -> Vec<String> {
+        state
+            .cache_indices
+            .iter()
+            .map(|&idx| data.achievements[idx].id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn achievement_cache_tracks_pending_filter_sort_query_and_data_changes() {
+        let data = sample_data();
+        let mut state = SamState::default();
+
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(
+            cached_ids(&state, &data),
+            vec!["alpha", "beta", "gamma", "delta"]
+        );
+        let first_pending_hash = state.cache_key.as_ref().map(|key| key.pending_hash);
+
+        // Unchanged inputs keep the same cache key/indices.
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(
+            state.cache_key.as_ref().map(|key| key.pending_hash),
+            first_pending_hash
+        );
+
+        // Pending toggles alter Unlocked/Locked filter results.
+        state.filter = SamFilter::Unlocked;
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(cached_ids(&state, &data), vec!["alpha"]);
+        state.pending_unlock.insert("beta".to_string());
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(cached_ids(&state, &data), vec!["alpha", "beta"]);
+        state.pending_lock.insert("alpha".to_string());
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(cached_ids(&state, &data), vec!["beta"]);
+
+        state.filter = SamFilter::Locked;
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(cached_ids(&state, &data), vec!["alpha", "gamma", "delta"]);
+
+        // Sort changes reorder cached indices.
+        state.filter = SamFilter::All;
+        state.sort = SamSort::Name;
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(
+            cached_ids(&state, &data),
+            vec!["alpha", "beta", "delta", "gamma"]
+        );
+
+        // Query changes override sort and search id/name/description.
+        state.query = "gamma".to_string();
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(cached_ids(&state, &data), vec!["gamma"]);
+        state.query.clear();
+
+        // Data changes (same app, different hidden flag) invalidate cache.
+        state.filter = SamFilter::Hidden;
+        ensure_achievement_cache(&mut state, &data);
+        assert_eq!(cached_ids(&state, &data), vec!["gamma"]);
+        let mut changed = data.clone();
+        changed.achievements[2].hidden = false;
+        ensure_achievement_cache(&mut state, &changed);
+        assert!(state.cache_indices.is_empty());
+
+        // Game/commit reset invalidates explicitly.
+        reset_on_game_change(&mut state, 42);
+        assert!(state.cache_indices.is_empty());
+        assert!(state.cache_key.is_none());
+    }
+
+    #[test]
+    fn commit_result_guard_and_stats_tab_payload_include_staged_achievements() {
+        assert!(commit_result_matches_app(Some(730), None, 730));
+        assert!(commit_result_matches_app(None, Some(730), 730));
+        assert!(!commit_result_matches_app(Some(730), None, 999));
+        assert!(!commit_result_matches_app(Some(730), Some(730), 999));
+        assert!(!commit_result_matches_app(None, None, 730));
+
+        let data = sample_data();
+        let mut state = SamState {
+            tab: SamTab::Stats,
+            ..SamState::default()
+        };
+        state.pending_unlock.insert("beta".to_string());
+        state.pending_lock.insert("alpha".to_string());
+        state
+            .stats_draft
+            .insert("s_int".to_string(), "99".to_string());
+        let (unlock_ids, lock_ids, stat_updates) = commit_payload(&data, &state);
+        assert_eq!(unlock_ids, vec!["beta".to_string()]);
+        assert_eq!(lock_ids, vec!["alpha".to_string()]);
+        assert_eq!(stat_updates, vec![("s_int".to_string(), 99.0)]);
+    }
+
+    #[test]
+    fn stale_commit_result_from_other_app_does_not_clear_current_staging() {
+        let (dir, core) = spawn_core();
+        let egui_ctx = egui::Context::default();
+        let theme = get_theme("default");
+        let mut textures = TextureCache::new(MAX_TEXTURES);
+        let mut toasts = ToastStack::new(3);
+        let mut open_settings = None;
+        let mut route = crate::ui::views::AppRoute::Games;
+        let mut search_open = false;
+        let mut quit_requested = false;
+
+        let mut snapshot = AppState {
+            sam: Some(sample_data()),
+            sam_commit_seq: 1,
+            sam_result_ok: Some(true),
+            sam_result_app_id: Some(999),
+            ..AppState::default()
+        };
+        let mut state = SamState {
+            loaded_app_id: Some(730),
+            pending_unlock: HashSet::from(["beta".to_string()]),
+            committing: true,
+            last_commit_seq: 0,
+            ..SamState::default()
+        };
+
+        let mut render_frame = |snapshot: &AppState, state: &mut SamState| {
+            let mut open_sam = Some(SamTarget {
+                app_id: 730,
+                name: "Test Game".to_string(),
+            });
+            let mut view = ViewCtx {
+                core: &core,
+                state: snapshot,
+                lang: Language::En,
+                theme,
+                textures: &mut textures,
+                toasts: &mut toasts,
+                open_settings: &mut open_settings,
+                open_sam: &mut open_sam,
+                route: &mut route,
+                search_open: &mut search_open,
+                quit_requested: &mut quit_requested,
+                data_dir: dir.path(),
+            };
+            let output = egui_ctx.run_ui(raw_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(ui, &mut view, state);
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        // Late result for app 999 must not clear app 730's staged changes.
+        render_frame(&snapshot, &mut state);
+        assert!(state.pending_unlock.contains("beta"));
+        assert!(state.committing);
+        assert_eq!(state.last_commit_seq, 1);
+
+        // Matching result for app 730 clears the staged state.
+        snapshot.sam_commit_seq = 2;
+        snapshot.sam_result_app_id = Some(730);
+        render_frame(&snapshot, &mut state);
+        assert!(!state.committing);
+        assert!(state.pending_unlock.is_empty());
 
         let mut core = core;
         core.shutdown(Duration::from_secs(2));

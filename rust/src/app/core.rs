@@ -1392,6 +1392,7 @@ impl Core {
             }
             state.sam_loading = true;
             state.sam_result_ok = None;
+            state.sam_result_app_id = None;
         });
         self.emit(Event::StateChanged);
         tokio::spawn(async move {
@@ -1405,6 +1406,7 @@ impl Core {
                         state.sam = Some(data.clone());
                         state.sam_loading = false;
                         state.sam_result_ok = None;
+                        state.sam_result_app_id = None;
                     });
                     core.emit(Event::StateChanged);
                     core.emit(Event::SamLoaded {
@@ -1479,6 +1481,7 @@ impl Core {
                             state.sam = Some(data.clone());
                         }
                         state.sam_result_ok = Some(true);
+                        state.sam_result_app_id = Some(app_id);
                         state.sam_commit_seq = state.sam_commit_seq.wrapping_add(1);
                         state.last_error = None;
                     });
@@ -1493,6 +1496,7 @@ impl Core {
                 Err(message) => {
                     core.update_state(|state| {
                         state.sam_result_ok = Some(false);
+                        state.sam_result_app_id = Some(app_id);
                         state.sam_commit_seq = state.sam_commit_seq.wrapping_add(1);
                         set_last_error(state, message.clone());
                     });
@@ -1522,6 +1526,7 @@ impl Core {
                             state.sam = Some(data.clone());
                         }
                         state.sam_result_ok = Some(true);
+                        state.sam_result_app_id = Some(app_id);
                         state.sam_commit_seq = state.sam_commit_seq.wrapping_add(1);
                         state.last_error = None;
                     });
@@ -1537,6 +1542,7 @@ impl Core {
                     let message = err.to_string();
                     core.update_state(|state| {
                         state.sam_result_ok = Some(false);
+                        state.sam_result_app_id = Some(app_id);
                         state.sam_commit_seq = state.sam_commit_seq.wrapping_add(1);
                         set_last_error(state, message.clone());
                     });
@@ -1887,6 +1893,7 @@ fn apply_account_change(
         state.sam = None;
         state.sam_loading = false;
         state.sam_result_ok = None;
+        state.sam_result_app_id = None;
     }
 }
 

@@ -5,13 +5,14 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 
 use crate::app::{Command, PreferencesPatch};
 use crate::models::GameItem;
-use crate::services::search::{filter_games, normalize_vietnamese};
+use crate::services::search::{natural_cmp_chars, normalize_vietnamese, score_game};
 use crate::ui::i18n::{t, tf, Language};
 use crate::ui::images::{ArtKind, ImageKey, ImageSource};
 use crate::ui::views::{AppRoute, SamTarget, SettingsTab, ViewCtx};
@@ -45,6 +46,17 @@ pub enum LibraryScope {
     Favorites,
 }
 
+/// Cache key for the derived filtered/sorted index list.
+#[derive(Debug, Clone, PartialEq)]
+struct LibraryCacheKey {
+    scope: LibraryScope,
+    query: String,
+    filter: GameFilter,
+    sort: GameSort,
+    favorites: Vec<i32>,
+    idling_ids: Vec<i32>,
+}
+
 /// Local UI state for the library view.
 #[derive(Debug, Clone)]
 pub struct LibraryState {
@@ -53,6 +65,10 @@ pub struct LibraryState {
     pub sort: GameSort,
     pub idle_all_confirm: bool,
     pub card_width: f32,
+    /// Games snapshot the cached indices were derived from (`Arc::ptr_eq`).
+    cache_games: Option<Arc<Vec<GameItem>>>,
+    cache_key: Option<LibraryCacheKey>,
+    cache_indices: Vec<usize>,
 }
 
 impl Default for LibraryState {
@@ -63,7 +79,51 @@ impl Default for LibraryState {
             sort: GameSort::Playtime,
             idle_all_confirm: false,
             card_width: 185.0,
+            cache_games: None,
+            cache_key: None,
+            cache_indices: Vec::new(),
         }
+    }
+}
+
+impl LibraryState {
+    /// Recompute the cached filtered/sorted indices only when the games
+    /// snapshot or any filter/sort input changed. Returns whether it rebuilt.
+    fn ensure_cache(&mut self, snapshot: &crate::app::AppState, scope: &LibraryScope) -> bool {
+        let same_games = self
+            .cache_games
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, &snapshot.games));
+        let same_inputs = self.cache_key.as_ref().is_some_and(|key| {
+            key.scope == *scope
+                && key.query == self.query
+                && key.filter == self.filter
+                && key.sort == self.sort
+                && key.favorites.as_slice() == snapshot.favorites.as_slice()
+                && key.idling_ids.as_slice() == snapshot.idling.active_app_ids.as_slice()
+        });
+        if same_games && same_inputs {
+            return false;
+        }
+        self.cache_indices = filtered_sorted_indices(
+            &snapshot.games,
+            &snapshot.favorites,
+            scope,
+            &self.query,
+            self.filter,
+            self.sort,
+            &snapshot.idling.active_app_ids,
+        );
+        self.cache_games = Some(Arc::clone(&snapshot.games));
+        self.cache_key = Some(LibraryCacheKey {
+            scope: scope.clone(),
+            query: self.query.clone(),
+            filter: self.filter,
+            sort: self.sort,
+            favorites: snapshot.favorites.clone(),
+            idling_ids: snapshot.idling.active_app_ids.clone(),
+        });
+        true
     }
 }
 
@@ -74,91 +134,50 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Case- and diacritic-insensitive natural comparison used for name sorting
-/// (approximates the TS `Intl.Collator('vi', { numeric: true, sensitivity: 'base' })`).
-fn compare_vi_names(a: &str, b: &str) -> Ordering {
-    let na = normalize_vietnamese(a);
-    let nb = normalize_vietnamese(b);
-    natural_cmp(&na, &nb).then_with(|| a.cmp(b))
+fn normalized_sort_key(name: &str) -> Vec<char> {
+    normalize_vietnamese(name).chars().collect()
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    while ai < ac.len() && bi < bc.len() {
-        let ad = ac[ai].is_ascii_digit();
-        let bd = bc[bi].is_ascii_digit();
-        if ad && bd {
-            let a_start = ai;
-            while ai < ac.len() && ac[ai].is_ascii_digit() {
-                ai += 1;
-            }
-            let b_start = bi;
-            while bi < bc.len() && bc[bi].is_ascii_digit() {
-                bi += 1;
-            }
-            let a_num: String = ac[a_start..ai].iter().collect();
-            let b_num: String = bc[b_start..bi].iter().collect();
-            let a_trim = a_num.trim_start_matches('0');
-            let b_trim = b_num.trim_start_matches('0');
-            let ord = a_trim
-                .len()
-                .cmp(&b_trim.len())
-                .then_with(|| a_trim.cmp(b_trim))
-                .then_with(|| a_num.len().cmp(&b_num.len()));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        } else {
-            if ac[ai] != bc[bi] {
-                return ac[ai].cmp(&bc[bi]);
-            }
-            ai += 1;
-            bi += 1;
-        }
-    }
-    ac.len()
-        .saturating_sub(ai)
-        .cmp(&bc.len().saturating_sub(bi))
-}
-
-/// Filter, scope, search and sort games following the TS library view semantics.
+/// Borrowed/internal filter + sort returning indices into `games`.
 ///
-/// Precedence:
-/// 1. Scope: `Favorites` keeps only games in `favorites`.
-/// 2. Filter: `HasCards`, `HasAchievements` and `Idling` narrow the list.
-/// 3. Query: when the trimmed query is non-empty, results keep the relevance
-///    order from [`filter_games`] (ranking by score, then lowercase name) and
-///    the selected sort is **not** applied — matching `GamesLibraryView.tsx`.
-/// 4. Sort: with an empty query the selected [`GameSort`] is applied.
-pub fn filter_sort_games(
+/// Avoids cloning `GameItem`s and precomputes normalized name keys once per
+/// candidate when sorting by name so comparators never allocate.
+fn filtered_sorted_indices(
     games: &[GameItem],
     favorites: &[i32],
-    scope: LibraryScope,
+    scope: &LibraryScope,
     query: &str,
     filter: GameFilter,
     sort: GameSort,
     idling_ids: &[i32],
-) -> Vec<GameItem> {
-    let mut list: Vec<GameItem> = games
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = games
         .iter()
-        .filter(|g| match scope {
+        .enumerate()
+        .filter(|(_, g)| match scope {
             LibraryScope::All => true,
             LibraryScope::Favorites => favorites.contains(&g.app_id),
         })
-        .filter(|g| match filter {
+        .filter(|(_, g)| match filter {
             GameFilter::All => true,
             GameFilter::HasAchievements => g.achievements_total.unwrap_or(0) > 0,
             GameFilter::Idling => idling_ids.contains(&g.app_id),
             GameFilter::HasCards => g.card_drops_remaining.unwrap_or(0) > 0,
         })
-        .cloned()
+        .map(|(idx, _)| idx)
         .collect();
 
     if !normalize_vietnamese(query).is_empty() {
-        return filter_games(query, &list).into_iter().cloned().collect();
+        let mut scored: Vec<(usize, i32, String)> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                let game = &games[idx];
+                score_game(query, &game.name, game.app_id)
+                    .map(|score| (idx, score, game.name.to_lowercase()))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        return scored.into_iter().map(|(idx, _, _)| idx).collect();
     }
 
     let ratio = |g: &GameItem| -> f64 {
@@ -170,33 +189,100 @@ pub fn filter_sort_games(
         }
     };
 
-    list.sort_by(|a, b| match sort {
-        GameSort::Playtime => b
-            .playtime_minutes
-            .cmp(&a.playtime_minutes)
-            .then_with(|| compare_vi_names(&a.name, &b.name)),
-        GameSort::Recent => b
-            .last_played_unix
-            .cmp(&a.last_played_unix)
-            .then_with(|| b.playtime_minutes.cmp(&a.playtime_minutes)),
-        GameSort::Name => compare_vi_names(&a.name, &b.name),
-        GameSort::Achievements => {
-            let ra = ratio(a);
-            let rb = ratio(b);
-            rb.partial_cmp(&ra)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| {
-                    b.achievements_total
-                        .unwrap_or(0)
-                        .cmp(&a.achievements_total.unwrap_or(0))
-                })
+    match sort {
+        GameSort::Playtime => {
+            let mut keyed: Vec<(usize, Vec<char>)> = indices
+                .into_iter()
+                .map(|idx| (idx, normalized_sort_key(&games[idx].name)))
+                .collect();
+            keyed.sort_by(|(ia, ka), (ib, kb)| {
+                let a = &games[*ia];
+                let b = &games[*ib];
+                b.playtime_minutes
+                    .cmp(&a.playtime_minutes)
+                    .then_with(|| natural_cmp_chars(ka, kb))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            keyed.into_iter().map(|(idx, _)| idx).collect()
         }
-        GameSort::Cards => b
-            .card_drops_remaining
-            .unwrap_or(0)
-            .cmp(&a.card_drops_remaining.unwrap_or(0)),
-    });
-    list
+        GameSort::Name => {
+            let mut keyed: Vec<(usize, Vec<char>)> = indices
+                .into_iter()
+                .map(|idx| (idx, normalized_sort_key(&games[idx].name)))
+                .collect();
+            keyed.sort_by(|(ia, ka), (ib, kb)| {
+                let a = &games[*ia];
+                let b = &games[*ib];
+                natural_cmp_chars(ka, kb).then_with(|| a.name.cmp(&b.name))
+            });
+            keyed.into_iter().map(|(idx, _)| idx).collect()
+        }
+        GameSort::Recent => {
+            indices.sort_by(|&ia, &ib| {
+                let a = &games[ia];
+                let b = &games[ib];
+                b.last_played_unix
+                    .cmp(&a.last_played_unix)
+                    .then_with(|| b.playtime_minutes.cmp(&a.playtime_minutes))
+            });
+            indices
+        }
+        GameSort::Achievements => {
+            indices.sort_by(|&ia, &ib| {
+                let a = &games[ia];
+                let b = &games[ib];
+                let ra = ratio(a);
+                let rb = ratio(b);
+                rb.partial_cmp(&ra)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| {
+                        b.achievements_total
+                            .unwrap_or(0)
+                            .cmp(&a.achievements_total.unwrap_or(0))
+                    })
+            });
+            indices
+        }
+        GameSort::Cards => {
+            indices.sort_by(|&ia, &ib| {
+                let a = &games[ia];
+                let b = &games[ib];
+                b.card_drops_remaining
+                    .unwrap_or(0)
+                    .cmp(&a.card_drops_remaining.unwrap_or(0))
+            });
+            indices
+        }
+    }
+}
+
+/// Filter, scope, search and sort games following the TS library view semantics.
+///
+/// Precedence:
+/// 1. Scope: `Favorites` keeps only games in `favorites`.
+/// 2. Filter: `HasCards`, `HasAchievements` and `Idling` narrow the list.
+/// 3. Query: when the trimmed query is non-empty, results keep the relevance
+///    order from [`crate::services::search::filter_games`] (ranking by score,
+///    then lowercase name) and the selected sort is **not** applied — matching
+///    `GamesLibraryView.tsx`.
+/// 4. Sort: with an empty query the selected [`GameSort`] is applied.
+///
+/// The render path uses [`filtered_sorted_indices`] instead of cloning every
+/// `GameItem` on each frame; this public helper remains as an owned convenience
+/// wrapper for tests and callers.
+pub fn filter_sort_games(
+    games: &[GameItem],
+    favorites: &[i32],
+    scope: LibraryScope,
+    query: &str,
+    filter: GameFilter,
+    sort: GameSort,
+    idling_ids: &[i32],
+) -> Vec<GameItem> {
+    filtered_sorted_indices(games, favorites, &scope, query, filter, sort, idling_ids)
+        .into_iter()
+        .map(|idx| games[idx].clone())
+        .collect()
 }
 
 /// Number of grid columns that fit in `available_width`.
@@ -313,27 +399,21 @@ fn card_dimensions(banner: bool, state_card_width: f32) -> (f32, f32) {
 
 pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) {
     let lang = ctx.lang;
-    let prefs = ctx.state.preferences.clone();
-    let idling = ctx.state.idling.clone();
-    let favorites = ctx.state.favorites.clone();
-    let games = ctx.state.games.clone();
-    let games_loading = ctx.state.games_loading;
-    let free_count = ctx.state.free_giveaway_count;
+    let snapshot = ctx.state;
+    let core = ctx.core;
     let scope = if matches!(*ctx.route, AppRoute::Favorites) {
         LibraryScope::Favorites
     } else {
         LibraryScope::All
     };
+    state.ensure_cache(snapshot, &scope);
+    let games = Arc::clone(&snapshot.games);
+    let prefs = &snapshot.preferences;
+    let idling = &snapshot.idling;
+    let favorites = &snapshot.favorites;
+    let games_loading = snapshot.games_loading;
+    let free_count = snapshot.free_giveaway_count;
 
-    let filtered = filter_sort_games(
-        &games,
-        &favorites,
-        scope.clone(),
-        &state.query,
-        state.filter,
-        state.sort,
-        &idling.active_app_ids,
-    );
     let base_count = match scope {
         LibraryScope::All => games.len(),
         LibraryScope::Favorites => games
@@ -342,11 +422,11 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
             .count(),
     };
     let banner = prefs.card_style == "banner";
-    let active_set: Vec<i32> = idling.active_app_ids.clone();
-    let current_batch: Vec<i32> = if idling.current_batch_app_ids.is_empty() {
-        idling.active_app_ids.clone()
+    let active_set: &[i32] = idling.active_app_ids.as_slice();
+    let current_batch: &[i32] = if idling.current_batch_app_ids.is_empty() {
+        idling.active_app_ids.as_slice()
     } else {
-        idling.current_batch_app_ids.clone()
+        idling.current_batch_app_ids.as_slice()
     };
     let pinned_app_id = if prefs.discord_rpc_enabled && prefs.discord_rpc_mode == "custom" {
         prefs.discord_rpc_custom_app_id
@@ -359,6 +439,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
     let now = now_ms();
+    let filtered_len = state.cache_indices.len();
 
     // Free giveaway alert banner (library scope only).
     if scope == LibraryScope::All && free_count > 0 {
@@ -470,7 +551,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
                 ButtonVariant::Ghost
             };
             if button(ui, &t(lang, key), variant, true).clicked() && !selected {
-                ctx.core.send(Command::UpdatePreferences {
+                core.send(Command::UpdatePreferences {
                     patch: PreferencesPatch {
                         card_style: Some(style.to_string()),
                         ..PreferencesPatch::default()
@@ -479,8 +560,11 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
             }
         }
 
-        if !filtered.is_empty() {
-            let all_idling = filtered.iter().all(|g| active_set.contains(&g.app_id));
+        if filtered_len > 0 {
+            let all_idling = state
+                .cache_indices
+                .iter()
+                .all(|&idx| active_set.contains(&games[idx].app_id));
             if all_idling {
                 if button(
                     ui,
@@ -490,17 +574,21 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
                 )
                 .clicked()
                 {
-                    ctx.core.send(Command::IdleStopAll);
+                    core.send(Command::IdleStopAll);
                 }
             } else {
                 let label = tf(
                     lang,
                     "games.idleAll",
-                    &[("count", &filtered.len().to_string())],
+                    &[("count", &filtered_len.to_string())],
                 );
                 if button(ui, &label, ButtonVariant::Primary, true).clicked() {
-                    ctx.core.send(Command::IdleSet {
-                        app_ids: filtered.iter().map(|g| g.app_id).collect(),
+                    core.send(Command::IdleSet {
+                        app_ids: state
+                            .cache_indices
+                            .iter()
+                            .map(|&idx| games[idx].app_id)
+                            .collect(),
                     });
                 }
             }
@@ -514,14 +602,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
         )
         .clicked()
         {
-            ctx.core.send(Command::RefreshLibrary { refresh: true });
+            core.send(Command::RefreshLibrary { refresh: true });
         }
 
         ui.label(
             RichText::new(tf(
                 lang,
                 "games.totalCount",
-                &[("count", &filtered.len().to_string())],
+                &[("count", &filtered_len.to_string())],
             ))
             .monospace(),
         );
@@ -562,7 +650,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
                     )
                     .clicked()
                     {
-                        ctx.core.send(Command::IdleRotateNow);
+                        core.send(Command::IdleRotateNow);
                     }
                 });
             });
@@ -580,7 +668,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
     }
 
     // Empty states.
-    if filtered.is_empty() {
+    if filtered_len == 0 {
         let has_query_or_filter = !state.query.trim().is_empty() || state.filter != GameFilter::All;
         let (title_key, desc_key) = if has_query_or_filter {
             ("games.emptySearchTitle", "games.emptySearchDesc")
@@ -633,7 +721,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
             state.filter = GameFilter::All;
         }
         if refresh {
-            ctx.core.send(Command::RefreshLibrary { refresh: true });
+            core.send(Command::RefreshLibrary { refresh: true });
         }
         if open_steam_api {
             *ctx.open_settings = Some(SettingsTab::SteamApi);
@@ -645,15 +733,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
     let (card_w, card_h) = card_dimensions(banner, state.card_width);
     let available_width = ui.available_width().max(card_w);
     let cols = grid_columns(available_width, card_w, GRID_SPACING).max(1);
-    let total_rows = filtered.len().div_ceil(cols);
+    let total_rows = filtered_len.div_ceil(cols);
 
     // Only rows intersecting the viewport are built (egui's `show_rows` uses
     // `visible_row_range`-style clamping internally); each visible card requests
     // artwork through `game_artwork` exactly once.
     let disable_tooltips = prefs.disable_tooltips;
-    let auto_idle_ids = idling.auto_idle_app_ids.clone();
     let auto_idle_enabled = idling.auto_idle_enabled;
-
+    let indices = &state.cache_indices;
     egui::ScrollArea::vertical()
         .id_salt("library-grid-scroll")
         .auto_shrink([false, false])
@@ -662,13 +749,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GRID_SPACING;
                     let start = row * cols;
-                    let end = (start + cols).min(filtered.len());
-                    for game in &filtered[start..end] {
+                    let end = (start + cols).min(indices.len());
+                    for &game_idx in &indices[start..end] {
+                        let game = &games[game_idx];
                         let is_idling = active_set.contains(&game.app_id);
                         let is_in_batch = current_batch.contains(&game.app_id);
                         let is_favorite = favorites.contains(&game.app_id);
                         let is_pinned = pinned_app_id == Some(game.app_id);
-                        let in_auto_idle = auto_idle_ids.contains(&game.app_id);
+                        let in_auto_idle = idling.auto_idle_app_ids.contains(&game.app_id);
                         let started_at = idling.started_at_unix_ms.get(&game.app_id).copied();
 
                         ui.allocate_ui_with_layout(
@@ -691,7 +779,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
                                     in_auto_idle,
                                     started_at,
                                     now,
-                                    &auto_idle_ids,
+                                    &idling.auto_idle_app_ids,
                                     auto_idle_enabled,
                                 );
                             },
@@ -1156,6 +1244,108 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_filter_sort_matches_public_and_cache_invalidates() {
+        let games = Arc::new(sample_games());
+        let favorites = vec![730, 30];
+        let idling = vec![400, 30];
+        let cases = [
+            (LibraryScope::All, "", GameFilter::All, GameSort::Playtime),
+            (LibraryScope::All, "", GameFilter::All, GameSort::Name),
+            (LibraryScope::All, "", GameFilter::All, GameSort::Recent),
+            (
+                LibraryScope::All,
+                "",
+                GameFilter::All,
+                GameSort::Achievements,
+            ),
+            (LibraryScope::All, "", GameFilter::All, GameSort::Cards),
+            (LibraryScope::Favorites, "", GameFilter::All, GameSort::Name),
+            (
+                LibraryScope::All,
+                "",
+                GameFilter::HasCards,
+                GameSort::Playtime,
+            ),
+            (
+                LibraryScope::All,
+                "",
+                GameFilter::Idling,
+                GameSort::Playtime,
+            ),
+            (LibraryScope::All, "wukong", GameFilter::All, GameSort::Name),
+        ];
+        for (scope, query, filter, sort) in cases {
+            let indices =
+                filtered_sorted_indices(&games, &favorites, &scope, query, filter, sort, &idling);
+            let ids: Vec<i32> = indices.iter().map(|&i| games[i].app_id).collect();
+            let public_ids: Vec<i32> = filter_sort_games(
+                &games,
+                &favorites,
+                scope.clone(),
+                query,
+                filter,
+                sort,
+                &idling,
+            )
+            .into_iter()
+            .map(|g| g.app_id)
+            .collect();
+            assert_eq!(
+                ids, public_ids,
+                "case {scope:?}/{query}/{filter:?}/{sort:?}"
+            );
+        }
+
+        // Cache is reused for identical snapshot + inputs and rebuilt when any
+        // relevant input or the games snapshot changes.
+        let snapshot = AppState {
+            games: Arc::clone(&games),
+            favorites: favorites.clone(),
+            idling: crate::models::IdlingStatus {
+                active_app_ids: idling.clone(),
+                ..crate::models::IdlingStatus::default()
+            },
+            ..AppState::default()
+        };
+        let mut state = LibraryState::default();
+        assert!(state.ensure_cache(&snapshot, &LibraryScope::All));
+        assert!(!state.ensure_cache(&snapshot, &LibraryScope::All));
+        let first = state.cache_indices.clone();
+        assert!(!first.is_empty());
+
+        state.query = "duong".to_string();
+        assert!(state.ensure_cache(&snapshot, &LibraryScope::All));
+        assert_ne!(state.cache_indices, first);
+        assert_eq!(state.cache_indices.len(), 1);
+        assert_eq!(games[state.cache_indices[0]].app_id, 30);
+
+        state.query.clear();
+        assert!(state.ensure_cache(&snapshot, &LibraryScope::All));
+        assert_eq!(state.cache_indices, first);
+
+        state.sort = GameSort::Name;
+        assert!(state.ensure_cache(&snapshot, &LibraryScope::All));
+
+        state.filter = GameFilter::HasCards;
+        assert!(state.ensure_cache(&snapshot, &LibraryScope::All));
+
+        let mut favorites_changed = snapshot.clone();
+        favorites_changed.favorites = vec![730];
+        assert!(state.ensure_cache(&favorites_changed, &LibraryScope::All));
+
+        let mut idling_changed = snapshot.clone();
+        idling_changed.idling.active_app_ids = vec![730];
+        assert!(state.ensure_cache(&idling_changed, &LibraryScope::All));
+
+        // A fresh games Arc with identical content still invalidates because
+        // identity changed (a library refresh always allocates a new Vec).
+        let replacement = Arc::new((*games).clone());
+        let mut snapshot_replaced = snapshot.clone();
+        snapshot_replaced.games = replacement;
+        assert!(state.ensure_cache(&snapshot_replaced, &LibraryScope::All));
+    }
+
+    #[test]
     fn grid_columns_edge_cases() {
         assert_eq!(grid_columns(100.0, 185.0, 16.0), 1);
         assert_eq!(grid_columns(0.0, 185.0, 16.0), 1);
@@ -1366,6 +1556,7 @@ mod tests {
             sort: GameSort::Name,
             idle_all_confirm: false,
             card_width: 185.0,
+            ..LibraryState::default()
         };
         for style in ["cover", "banner"] {
             state.preferences.card_style = style.to_string();

@@ -64,6 +64,9 @@ pub struct UltraApp {
     quit_requested: bool,
     last_logic_pass: Option<u64>,
     last_active_account_key: Option<String>,
+    /// Pass number when the deferred tray-fallback notice was queued. Used to
+    /// avoid showing it in the same visible pass that issues `Minimized(true)`.
+    pending_fallback_notice_pass: Option<u64>,
 }
 
 impl UltraApp {
@@ -124,6 +127,7 @@ impl UltraApp {
             quit_requested: false,
             last_logic_pass: None,
             last_active_account_key: initial_account_key,
+            pending_fallback_notice_pass: None,
         };
         let snapshot = Arc::clone(&app.current_snapshot);
         app.sync_visual_preferences(&cc.egui_ctx, &snapshot, now);
@@ -209,6 +213,9 @@ impl UltraApp {
         let mut shutdown_event = false;
         for event in self.core.drain_events() {
             let effects = ingest_event(event, ctx, &mut self.textures, &mut self.toasts, now);
+            if let Some(app_id) = effects.claim_store_app_id {
+                self.ui_state.free_games.pending_open_store_app_id = Some(app_id);
+            }
             if effects.shutdown_complete {
                 shutdown_event = true;
             }
@@ -245,7 +252,11 @@ impl UltraApp {
         let tray_available = self.tray_available && self.tray.is_some();
         if !self.startup_handled && (snapshot.engine_ready || snapshot.last_error.is_some()) {
             self.startup_handled = true;
-            match startup_window_state(snapshot.preferences.start_minimized, tray_available) {
+            match resolve_startup_window_state(
+                snapshot.preferences.start_minimized,
+                tray_available,
+                snapshot.last_error.is_some(),
+            ) {
                 StartupWindowState::Visible => {}
                 StartupWindowState::HiddenInTray => {
                     self.window_hidden = true;
@@ -279,13 +290,10 @@ impl UltraApp {
                 CloseAction::MinimizeFallback => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    self.toasts.push(
-                        ToastKind::Warning,
-                        Some(t(lang, "toasts.trayUnavailableTitle")),
-                        t(lang, "toasts.trayUnavailableDesc"),
-                        now,
-                        TOAST_DURATION,
-                    );
+                    // While minimized eframe skips rendering and the toast
+                    // would expire unseen; defer it until a later visible pass
+                    // (not this same pass, which still reports unminimized).
+                    self.pending_fallback_notice_pass = Some(ctx.cumulative_pass_nr());
                 }
                 CloseAction::Exit => self.request_quit(),
             }
@@ -527,6 +535,21 @@ impl eframe::App for UltraApp {
         if self.last_logic_pass != Some(ctx.cumulative_pass_nr()) {
             self.tick(&ctx);
         }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if take_pending_fallback_notice(
+            &mut self.pending_fallback_notice_pass,
+            ctx.cumulative_pass_nr(),
+            minimized,
+        ) {
+            let lang = resolve_language(&self.current_snapshot.preferences.language);
+            self.toasts.push(
+                ToastKind::Warning,
+                Some(t(lang, "toasts.trayUnavailableTitle")),
+                t(lang, "toasts.trayUnavailableDesc"),
+                Instant::now(),
+                TOAST_DURATION,
+            );
+        }
         self.render(ui, &ctx);
         schedule_toast_repaint(&self.toasts, &ctx, Instant::now());
     }
@@ -536,8 +559,40 @@ impl eframe::App for UltraApp {
     }
 }
 
+/// Startup window state, keeping the window visible when Core initialization
+/// failed so the error message is not hidden in the tray.
+fn resolve_startup_window_state(
+    start_minimized: bool,
+    tray_available: bool,
+    init_error: bool,
+) -> StartupWindowState {
+    if init_error {
+        StartupWindowState::Visible
+    } else {
+        startup_window_state(start_minimized, tray_available)
+    }
+}
+
+/// Consume the deferred tray-fallback notice on a later visible pass (not the
+/// pass that issued `Minimized(true)`, and not while minimized). Returns
+/// `true` on the frame the toast should be pushed.
+fn take_pending_fallback_notice(
+    pending_pass: &mut Option<u64>,
+    current_pass: u64,
+    minimized: bool,
+) -> bool {
+    let ready = pending_pass.is_some_and(|issued| current_pass > issued);
+    if ready && !minimized {
+        *pending_pass = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Reset the sign-in view once when `active_account` transitions
-/// `Some` → `None`, and remember the latest active account key.
+/// `Some` → `None`, clear sensitive sign-in drafts on `None` → `Some`, and
+/// remember the latest active account key.
 fn update_account_transition(
     last_active_account_key: &mut Option<String>,
     snapshot: &AppState,
@@ -547,8 +602,12 @@ fn update_account_transition(
         .active_account
         .as_ref()
         .map(|account| account.key.clone());
-    if last_active_account_key.is_some() && current_key.is_none() {
+    let was_active = last_active_account_key.is_some();
+    let is_active = current_key.is_some();
+    if was_active && !is_active {
         crate::ui::views::sign_in::reset_after_logout(sign_in);
+    } else if !was_active && is_active {
+        crate::ui::views::sign_in::clear_secrets_on_login(sign_in);
     }
     *last_active_account_key = current_key;
 }
@@ -912,6 +971,80 @@ mod tests {
         sign_in.username = "typed-again".to_string();
         update_account_transition(&mut last_key, &logged_out, &mut sign_in);
         assert_eq!(sign_in.username, "typed-again");
+    }
+
+    #[test]
+    fn pending_tray_fallback_notice_waits_for_visible_and_fires_once() {
+        let mut pending_pass = Some(5);
+        // Same pass that issued minimize must not consume the notice.
+        assert!(!take_pending_fallback_notice(&mut pending_pass, 5, false));
+        assert!(pending_pass.is_some());
+        // Minimized frames must not consume/expire the notice.
+        assert!(!take_pending_fallback_notice(&mut pending_pass, 6, true));
+        assert!(pending_pass.is_some());
+        assert!(!take_pending_fallback_notice(&mut pending_pass, 7, true));
+        assert!(pending_pass.is_some());
+        // First later visible pass emits it and clears the flag.
+        assert!(take_pending_fallback_notice(&mut pending_pass, 8, false));
+        assert!(pending_pass.is_none());
+        assert!(!take_pending_fallback_notice(&mut pending_pass, 9, false));
+        // Nothing pending: never emits.
+        let mut idle: Option<u64> = None;
+        assert!(!take_pending_fallback_notice(&mut idle, 10, false));
+    }
+
+    #[test]
+    fn startup_window_stays_visible_when_core_init_errored() {
+        for start_minimized in [false, true] {
+            for tray_available in [false, true] {
+                assert_eq!(
+                    resolve_startup_window_state(start_minimized, tray_available, true),
+                    StartupWindowState::Visible
+                );
+                assert_eq!(
+                    resolve_startup_window_state(start_minimized, tray_available, false),
+                    startup_window_state(start_minimized, tray_available)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn account_transition_clears_sign_in_secrets_on_login() {
+        let mut last_key = None;
+        let mut sign_in = SignInState {
+            active_tab: AuthTab::Credentials,
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            guard_code: "ABCDE".to_string(),
+            cred_error: Some("bad".to_string()),
+            local_error: Some("local".to_string()),
+            cred_submitting: true,
+            guard_submitting: true,
+            ..SignInState::default()
+        };
+        let logged_in = AppState {
+            active_account: Some(AccountProfile {
+                key: "key-1".to_string(),
+                ..AccountProfile::default()
+            }),
+            ..AppState::default()
+        };
+        update_account_transition(&mut last_key, &logged_in, &mut sign_in);
+        assert_eq!(last_key.as_deref(), Some("key-1"));
+        assert!(sign_in.password.is_empty());
+        assert!(sign_in.guard_code.is_empty());
+        assert!(sign_in.cred_error.is_none());
+        assert!(sign_in.local_error.is_none());
+        assert!(!sign_in.cred_submitting);
+        assert!(!sign_in.guard_submitting);
+        assert_eq!(sign_in.username, "alice");
+
+        // None -> None does not touch drafts.
+        let mut last_key = None;
+        sign_in.password = "draft".to_string();
+        update_account_transition(&mut last_key, &AppState::default(), &mut sign_in);
+        assert_eq!(sign_in.password, "draft");
     }
 
     #[test]

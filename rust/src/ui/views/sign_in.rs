@@ -112,6 +112,18 @@ pub fn reset_after_logout(state: &mut SignInState) {
     *state = SignInState::default();
 }
 
+/// Clear sensitive input drafts once login succeeds (`None -> Some` transition
+/// of `active_account`), so plaintext password/guard code and stale login
+/// errors do not linger in memory during the authenticated session.
+pub fn clear_secrets_on_login(state: &mut SignInState) {
+    state.password.clear();
+    state.guard_code.clear();
+    state.cred_error = None;
+    state.local_error = None;
+    state.cred_submitting = false;
+    state.guard_submitting = false;
+}
+
 /// Compute the payload to send for a Steam Guard submission.
 ///
 /// * `device_confirm` never takes input, so it always submits `Some(None)`.

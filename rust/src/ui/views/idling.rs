@@ -1,5 +1,6 @@
 //! Currently idling view with elapsed timers, batch rotation and stop controls.
 
+use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
@@ -50,44 +51,43 @@ fn card_dimensions(banner: bool) -> (f32, f32) {
     }
 }
 
+/// Order active app ids with the current batch first when batch rotation is
+/// active. Borrows the input slice when there is nothing to reorder.
+fn ordered_active_ids<'a>(
+    active_ids: &'a [i32],
+    current_batch: &[i32],
+    batch_count: i32,
+) -> Cow<'a, [i32]> {
+    if batch_count > 1 {
+        let mut ids = active_ids.to_vec();
+        ids.sort_by_key(|app_id| usize::from(!current_batch.contains(app_id)));
+        Cow::Owned(ids)
+    } else {
+        Cow::Borrowed(active_ids)
+    }
+}
+
+fn active_game(games: &[GameItem], app_id: i32) -> Option<&GameItem> {
+    games.iter().find(|game| game.app_id == app_id)
+}
+
 pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
     let lang = ctx.lang;
-    let idling = ctx.state.idling.clone();
-    let games = ctx.state.games.clone();
-    let banner = ctx.state.preferences.card_style == "banner";
+    let snapshot = ctx.state;
+    let idling = &snapshot.idling;
+    let games = snapshot.games.as_slice();
+    let banner = snapshot.preferences.card_style == "banner";
+    let disable_tooltips = snapshot.preferences.disable_tooltips;
     let now = now_ms();
 
-    let active_ids = &idling.active_app_ids;
-    let current_batch: Vec<i32> = if idling.current_batch_app_ids.is_empty() {
-        active_ids.clone()
+    let active_ids = idling.active_app_ids.as_slice();
+    let current_batch: &[i32] = if idling.current_batch_app_ids.is_empty() {
+        active_ids
     } else {
-        idling.current_batch_app_ids.clone()
+        idling.current_batch_app_ids.as_slice()
     };
 
-    let mut active_games: Vec<GameItem> = active_ids
-        .iter()
-        .map(|app_id| {
-            games
-                .iter()
-                .find(|g| g.app_id == *app_id)
-                .cloned()
-                .unwrap_or_else(|| GameItem {
-                    app_id: *app_id,
-                    name: format!("App {app_id}"),
-                    playtime_minutes: 0,
-                    last_played_unix: 0,
-                    achievements_unlocked: None,
-                    achievements_total: None,
-                    card_drops_remaining: None,
-                    cover_url: None,
-                    header_url: None,
-                    hero_url: None,
-                })
-        })
-        .collect();
-    if idling.batch_count > 1 {
-        active_games.sort_by_key(|g| usize::from(!current_batch.contains(&g.app_id)));
-    }
+    let active_order = ordered_active_ids(active_ids, current_batch, idling.batch_count);
 
     let earliest_start = active_ids
         .iter()
@@ -95,7 +95,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
         .filter(|v| *v > 0)
         .min();
 
-    if !active_games.is_empty() {
+    if !active_ids.is_empty() {
         // Keep timers and the batch countdown ticking each second.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
@@ -115,7 +115,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
                     ui.horizontal_wrapped(|ui| {
                         ui.heading(t(lang, "nav.idling"));
                         ui.label(
-                            RichText::new(active_games.len().to_string())
+                            RichText::new(active_ids.len().to_string())
                                 .monospace()
                                 .strong(),
                         );
@@ -123,19 +123,19 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
                             ui.label(RichText::new(elapsed_label(start, now)).monospace());
                         }
                     });
-                    let desc = if active_games.is_empty() {
+                    let desc = if active_ids.is_empty() {
                         t(lang, "games.emptyIdlingDesc")
                     } else {
                         tf(
                             lang,
                             "nav.activeIdlingCount",
-                            &[("count", &active_games.len().to_string())],
+                            &[("count", &active_ids.len().to_string())],
                         )
                     };
                     ui.label(RichText::new(desc).weak());
                 });
 
-                if !active_games.is_empty()
+                if !active_ids.is_empty()
                     && button(
                         ui,
                         &t(lang, "nav.stopAllIdling"),
@@ -150,7 +150,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
         });
 
     // Batch rotation strip.
-    if idling.batch_count > 1 && !active_games.is_empty() {
+    if idling.batch_count > 1 && !active_ids.is_empty() {
         ui.add_space(8.0);
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -171,7 +171,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
                                     ("index", &idling.batch_index.to_string()),
                                     ("total", &idling.batch_count.to_string()),
                                     ("batch", &current_batch.len().to_string()),
-                                    ("all", &active_games.len().to_string()),
+                                    ("all", &active_ids.len().to_string()),
                                 ],
                             )
                         } else {
@@ -199,7 +199,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
     ui.add_space(10.0);
 
     // Empty state or virtualized grid.
-    if active_games.is_empty() {
+    if active_ids.is_empty() {
         let mut idle_all = false;
         let mut go_library = false;
         ui.vertical_centered(|ui| {
@@ -235,8 +235,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
         let (card_w, card_h) = card_dimensions(banner);
         let available = ui.available_width().max(card_w);
         let cols = grid_columns(available, card_w, GRID_SPACING).max(1);
-        let total_rows = active_games.len().div_ceil(cols);
-        let disable_tooltips = ctx.state.preferences.disable_tooltips;
+        let total_rows = active_order.len().div_ceil(cols);
 
         egui::ScrollArea::vertical()
             .id_salt("idling-grid-scroll")
@@ -246,10 +245,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GRID_SPACING;
                         let start = row * cols;
-                        let end = (start + cols).min(active_games.len());
-                        for game in &active_games[start..end] {
-                            let started_at = idling.started_at_unix_ms.get(&game.app_id).copied();
-                            let in_batch = current_batch.contains(&game.app_id);
+                        let end = (start + cols).min(active_order.len());
+                        for &app_id in &active_order[start..end] {
+                            let started_at = idling.started_at_unix_ms.get(&app_id).copied();
+                            let in_batch = current_batch.contains(&app_id);
+                            let game = active_game(games, app_id);
+                            let name = game
+                                .map(|g| Cow::Borrowed(g.name.as_str()))
+                                .unwrap_or_else(|| Cow::Owned(format!("App {app_id}")));
                             ui.allocate_ui_with_layout(
                                 Vec2::new(card_w, card_h),
                                 Layout::top_down(Align::Min),
@@ -257,7 +260,8 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
                                     render_idle_card(
                                         ui,
                                         ctx,
-                                        game,
+                                        app_id,
+                                        &name,
                                         lang,
                                         banner,
                                         card_w,
@@ -281,7 +285,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
         let count_text = tf(
             lang,
             "nav.activeIdlingCount",
-            &[("count", &active_games.len().to_string())],
+            &[("count", &active_ids.len().to_string())],
         );
         let proceed = t(lang, "common.confirm");
         let cancel = t(lang, "common.cancel");
@@ -309,7 +313,8 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut IdlingState) {
 fn render_idle_card(
     ui: &mut egui::Ui,
     ctx: &mut ViewCtx<'_>,
-    game: &GameItem,
+    app_id: i32,
+    name: &str,
     lang: Language,
     banner: bool,
     card_w: f32,
@@ -345,15 +350,12 @@ fn render_idle_card(
             ctx.textures,
             ctx.core,
             ImageKey::Artwork {
-                app_id: game.app_id,
+                app_id,
                 kind: kind.clone(),
             },
-            ImageSource::Artwork {
-                app_id: game.app_id,
-                kind,
-            },
+            ImageSource::Artwork { app_id, kind },
             Vec2::new(inner_w, img_h),
-            &game.name,
+            name,
         );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -366,9 +368,9 @@ fn render_idle_card(
                 ui.label(RichText::new(t(lang, "games.rotatingBadge")).small());
             }
         });
-        ui.label(RichText::new(&game.name).strong());
+        ui.label(RichText::new(name).strong());
         ui.label(
-            RichText::new(format!("AppID {}", game.app_id))
+            RichText::new(format!("AppID {app_id}"))
                 .small()
                 .color(visuals.weak_text_color()),
         );
@@ -376,9 +378,7 @@ fn render_idle_card(
         let stop_conf = button(ui, &stop_label, ButtonVariant::DangerSoft, true);
         let stop_tip = t(lang, "games.idleStop");
         if widgets::tooltip(!disable_tooltips, stop_conf, &stop_tip).clicked() {
-            ctx.core.send(Command::IdleToggle {
-                app_id: game.app_id,
-            });
+            ctx.core.send(Command::IdleToggle { app_id });
         }
     });
 }
@@ -425,6 +425,19 @@ mod tests {
         assert_eq!(elapsed_label(1_000, 1_000 + 59_999), "00:00:59");
         assert_eq!(elapsed_label(0, 36_000_000), "10:00:00");
         assert_eq!(elapsed_label(0, 360_000_000), "100:00:00");
+    }
+
+    #[test]
+    fn ordered_active_ids_puts_current_batch_first_and_borrows_when_no_rotation() {
+        let active = [730, 999, 570];
+        let borrowed = ordered_active_ids(&active, &[570], 1);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(&*borrowed, &active[..]);
+        let ordered = ordered_active_ids(&active, &[570, 999], 2);
+        match ordered {
+            Cow::Owned(ids) => assert_eq!(ids, vec![999, 570, 730]),
+            Cow::Borrowed(_) => panic!("rotation should reorder into owned ids"),
+        }
     }
 
     #[test]

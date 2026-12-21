@@ -11,7 +11,9 @@ use crate::app::commands::PreferencesPatch;
 use crate::app::{Command, ToastKind};
 use crate::models::GameItem;
 use crate::services::search::filter_games;
-use crate::ui::ambient::{paint_background, AmbientConfig};
+use crate::ui::ambient::{
+    decide_repaint, paint_background, AmbientConfig, AmbientDecision, AmbientGating,
+};
 use crate::ui::background::{
     pick_background_file, process_background_file, resolve_background_path,
 };
@@ -221,7 +223,21 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut SettingsState)
     }
 
     let close_requested = Cell::new(false);
-    if egui_ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+    // While the clear-secrets confirmation modal is open, Escape belongs to
+    // that inner confirm modal (cancel confirm), not the whole overlay. Consume
+    // it up front so neither the overlay modal's own Escape handling nor its
+    // close callback can close the whole settings overlay.
+    let mut escape_cancelled_confirm = false;
+    if state.clear_secrets_requested
+        && egui_ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.clear_secrets_requested = false;
+        escape_cancelled_confirm = true;
+    }
+    if !escape_cancelled_confirm
+        && !state.clear_secrets_requested
+        && egui_ctx.input(|input| input.key_pressed(egui::Key::Escape))
+    {
         close_requested.set(true);
     }
 
@@ -670,6 +686,35 @@ fn preview_fps(prefs_fps: i32) -> u32 {
     }
 }
 
+fn preview_gating(ui: &Ui) -> AmbientGating {
+    let (focused, minimized, occluded) = ui.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.focused.unwrap_or(true),
+            viewport.minimized.unwrap_or(false),
+            viewport.occluded.unwrap_or(false),
+        )
+    });
+    AmbientGating {
+        focused,
+        minimized,
+        hidden: occluded,
+    }
+}
+
+/// Repaint cadence for the animated Appearance preview, gated on viewport
+/// focus/minimized/visibility so the preview never wakes a minimized/hidden
+/// window.
+fn preview_repaint_delay(
+    config: &AmbientConfig,
+    gating: AmbientGating,
+) -> Option<std::time::Duration> {
+    match decide_repaint(config, gating) {
+        AmbientDecision::Paint { repaint_after } => Some(repaint_after),
+        AmbientDecision::StaticNoRepaint => None,
+    }
+}
+
 fn render_preview_stage(
     ui: &mut Ui,
     ctx: &mut ViewCtx<'_>,
@@ -719,9 +764,9 @@ fn render_preview_stage(
             pointer,
             config.interactive,
         );
-        let interval = 1.0 / config.fps.max(1) as f32;
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f32(interval));
+        if let Some(delay) = preview_repaint_delay(&config, preview_gating(ui)) {
+            ui.ctx().request_repaint_after(delay);
+        }
     } else {
         let colors = [
             preset.tokens.bg_canvas,
@@ -1715,6 +1760,117 @@ mod tests {
             assert_eq!(state.discord_client_id_draft, "client-42");
             assert!((state.intensity_draft - 0.75).abs() < 0.001);
         }
+        shutdown_core(core);
+    }
+
+    #[test]
+    fn preview_repaint_respects_focus_minimized_and_hidden() {
+        let shader = ThemeId::Aurora
+            .shader_id()
+            .expect("aurora has an animated shader");
+        let config = AmbientConfig {
+            theme: ThemeId::Aurora,
+            shader: Some(shader),
+            intensity: 0.5,
+            fps: 60,
+            interactive: true,
+            force_motion: true,
+            has_custom_background: false,
+        };
+        let focused = AmbientGating {
+            focused: true,
+            minimized: false,
+            hidden: false,
+        };
+        assert_eq!(
+            preview_repaint_delay(&config, focused),
+            Some(Duration::from_secs_f32(1.0 / 60.0))
+        );
+        // force_motion keeps preview animating while unfocused.
+        assert_eq!(
+            preview_repaint_delay(
+                &config,
+                AmbientGating {
+                    focused: false,
+                    minimized: false,
+                    hidden: false,
+                }
+            ),
+            Some(Duration::from_secs_f32(1.0 / 60.0))
+        );
+        // Minimized or hidden windows must not be woken for the preview.
+        assert_eq!(
+            preview_repaint_delay(
+                &config,
+                AmbientGating {
+                    focused: true,
+                    minimized: true,
+                    hidden: false,
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            preview_repaint_delay(
+                &config,
+                AmbientGating {
+                    focused: true,
+                    minimized: false,
+                    hidden: true,
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn escape_with_clear_secrets_confirm_open_only_cancels_confirm() {
+        let (dir, core) = spawn_core();
+        let egui_ctx = Context::default();
+        let snapshot = AppState::default();
+        let mut state = SettingsState::default();
+
+        // First frame initializes drafts; then arm the clear-secrets confirm
+        // and render one frame so both modals are open.
+        let open = render_settings(
+            &egui_ctx,
+            &core,
+            dir.path(),
+            &snapshot,
+            Language::En,
+            SettingsTab::SteamApi,
+            &mut state,
+            raw_input(),
+        );
+        assert_eq!(open, Some(SettingsTab::SteamApi));
+        state.clear_secrets_requested = true;
+        let open = render_settings(
+            &egui_ctx,
+            &core,
+            dir.path(),
+            &snapshot,
+            Language::En,
+            SettingsTab::SteamApi,
+            &mut state,
+            raw_input(),
+        );
+        assert_eq!(open, Some(SettingsTab::SteamApi));
+        assert!(state.clear_secrets_requested);
+
+        // Escape is consumed by the inner confirm modal; the settings overlay
+        // stays open and only the confirmation is dismissed.
+        let open = render_settings(
+            &egui_ctx,
+            &core,
+            dir.path(),
+            &snapshot,
+            Language::En,
+            SettingsTab::SteamApi,
+            &mut state,
+            escape_input(),
+        );
+        assert_eq!(open, Some(SettingsTab::SteamApi));
+        assert!(!state.clear_secrets_requested);
         shutdown_core(core);
     }
 

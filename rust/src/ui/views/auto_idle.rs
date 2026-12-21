@@ -40,14 +40,23 @@ pub fn select_all_ids(games: &[GameItem]) -> Vec<i32> {
 
 /// Filter library games using the shared fuzzy search, preserving its order.
 pub fn filtered_games(games: &[GameItem], query: &str) -> Vec<GameItem> {
-    filter_games(query, games).into_iter().cloned().collect()
+    filtered_game_refs(games, query)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// Borrowed search used by the render path; avoids cloning every `GameItem`.
+fn filtered_game_refs<'a>(games: &'a [GameItem], query: &str) -> Vec<&'a GameItem> {
+    filter_games(query, games)
 }
 
 pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState) {
     let lang = ctx.lang;
-    let games = ctx.state.games.clone();
-    let idling = ctx.state.idling.clone();
-    let auto_ids = idling.auto_idle_app_ids;
+    let snapshot = ctx.state;
+    let games = snapshot.games.as_slice();
+    let idling = &snapshot.idling;
+    let auto_ids = idling.auto_idle_app_ids.as_slice();
     let auto_enabled = idling.auto_idle_enabled;
     let core: &CoreHandle = ctx.core;
 
@@ -96,7 +105,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState)
                         );
                         if button(ui, &label, ButtonVariant::Secondary, true).clicked() {
                             core.send(Command::SetAutoIdle {
-                                app_ids: select_all_ids(&games),
+                                app_ids: select_all_ids(games),
                                 enabled: true,
                             });
                         }
@@ -111,7 +120,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState)
                         .clicked()
                         {
                             core.send(Command::IdleSet {
-                                app_ids: auto_ids.clone(),
+                                app_ids: auto_ids.to_vec(),
                             });
                         }
                         if button(
@@ -146,7 +155,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState)
                         None,
                     ) {
                         core.send(Command::SetAutoIdle {
-                            app_ids: auto_ids.clone(),
+                            app_ids: auto_ids.to_vec(),
                             enabled: !auto_enabled,
                         });
                     }
@@ -177,7 +186,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState)
             let placeholder = t(lang, "games.searchPlaceholder");
             let _ = search_input(ui, "auto-idle-search", &mut state.query, &placeholder);
 
-            let filtered = filtered_games(&games, &state.query);
+            let filtered = filtered_game_refs(games, &state.query);
             if filtered.is_empty() {
                 ui.add_space(12.0);
                 let key = if state.query.trim().is_empty() {
@@ -193,7 +202,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState)
                     .auto_shrink([false, false])
                     .show_rows(ui, 34.0, filtered.len(), |ui, row_range| {
                         for index in row_range {
-                            let game = &filtered[index];
+                            let game = filtered[index];
                             let mut checked = auto_ids.contains(&game.app_id);
                             egui::Frame::new()
                                 .fill(visuals.widgets.inactive.weak_bg_fill)
@@ -206,7 +215,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut AutoIdleState)
                                             .add(egui::Checkbox::without_text(&mut checked))
                                             .changed()
                                         {
-                                            let next = toggle_auto_idle(&auto_ids, game.app_id);
+                                            let next = toggle_auto_idle(auto_ids, game.app_id);
                                             core.send(Command::SetAutoIdle {
                                                 app_ids: next,
                                                 enabled: auto_enabled,
@@ -283,6 +292,26 @@ mod tests {
         ];
         assert_eq!(select_all_ids(&games), vec![3, 1, 2]);
         assert!(select_all_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn filtered_game_refs_borrows_snapshot_and_matches_owned_helper() {
+        let games = sample_games();
+        for query in ["", "wukong", "duong dua", "730", "zzzzz"] {
+            let refs = filtered_game_refs(&games, query);
+            let owned = filtered_games(&games, query);
+            let ref_ids: Vec<i32> = refs.iter().map(|g| g.app_id).collect();
+            let owned_ids: Vec<i32> = owned.iter().map(|g| g.app_id).collect();
+            assert_eq!(ref_ids, owned_ids, "query {query:?}");
+            for (borrowed, cloned) in refs.iter().zip(owned.iter()) {
+                let original = games
+                    .iter()
+                    .find(|g| g.app_id == borrowed.app_id)
+                    .expect("borrowed game comes from snapshot");
+                assert!(std::ptr::eq(*borrowed, original));
+                assert_eq!(borrowed.app_id, cloned.app_id);
+            }
+        }
     }
 
     #[test]

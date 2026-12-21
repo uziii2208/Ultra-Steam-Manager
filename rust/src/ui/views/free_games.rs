@@ -4,7 +4,7 @@ use eframe::egui::{self, Layout, RichText, Vec2};
 
 use crate::app::{Command, CoreHandle};
 use crate::models::{FreeSteamDealItem, FreeSteamEventsCatalog};
-use crate::ui::i18n::{t, tf, Language};
+use crate::ui::i18n::{lang_code, t, tf, Language};
 use crate::ui::images::{url_hash, ImageKey, ImageSource};
 use crate::ui::texture_cache::TextureCache;
 use crate::ui::views::library::grid_columns;
@@ -25,6 +25,51 @@ pub struct FreeGamesState {
     pub last_catalog_key: Option<i64>,
     pub auto_requested: bool,
     pub last_claim_seq: u64,
+    /// Failed claim awaiting catalog lookup before opening its store URL.
+    pub pending_open_store_app_id: Option<i32>,
+    /// Last language for which a catalog load was requested/initialized.
+    pub last_requested_lang: Option<String>,
+}
+
+/// Resolve the store URL for a failed claim, falling back to the canonical
+/// Steam store app page if the deal or its `store_url` is missing/empty.
+pub fn claim_store_url(catalog: &FreeSteamEventsCatalog, app_id: i32) -> String {
+    catalog
+        .giveaways
+        .iter()
+        .chain(catalog.trending_free.iter())
+        .find(|deal| deal.app_id == app_id)
+        .map(|deal| deal.store_url.trim())
+        .filter(|url| !url.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("https://store.steampowered.com/app/{app_id}"))
+}
+
+/// Take the pending store URL once when a catalog is available. Clears the
+/// pending app id so the same frame/future frames do not re-open the URL.
+fn take_pending_store_url(
+    state: &mut FreeGamesState,
+    catalog: &FreeSteamEventsCatalog,
+) -> Option<String> {
+    let app_id = state.pending_open_store_app_id?;
+    state.pending_open_store_app_id = None;
+    Some(claim_store_url(catalog, app_id))
+}
+
+/// Track the requested catalog language. Returns `true` only when the language
+/// changed after initialization so the first frame does not double-request.
+fn should_reload_for_language(last: &mut Option<String>, current: &str) -> bool {
+    match last.as_deref() {
+        None => {
+            *last = Some(current.to_string());
+            false
+        }
+        Some(previous) if previous == current => false,
+        Some(_) => {
+            *last = Some(current.to_string());
+            true
+        }
+    }
 }
 
 /// Format a Unix timestamp (seconds) as a UTC calendar date.
@@ -63,29 +108,43 @@ pub fn section_deals(
 
 pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut FreeGamesState) {
     let lang = ctx.lang;
-    let loading = ctx.state.free_games_loading;
-    let snapshot_claiming = ctx.state.claiming_app_id;
-    let claim_seq = ctx.state.claim_result_seq;
+    let snapshot = ctx.state;
+    let core = ctx.core;
+    let loading = snapshot.free_games_loading;
+    let snapshot_claiming = snapshot.claiming_app_id;
+    let claim_seq = snapshot.claim_result_seq;
 
     // Clear local claiming state once Core reports a finished claim.
     if state.last_claim_seq != claim_seq {
         state.last_claim_seq = claim_seq;
         state.claiming_app_id = None;
     }
-    let has_catalog = ctx.state.free_catalog.is_some();
-    if let Some(catalog) = &ctx.state.free_catalog {
+    let has_catalog = snapshot.free_catalog.is_some();
+    if let Some(catalog) = snapshot.free_catalog.as_ref() {
         state.last_catalog_key = Some(catalog.fetched_at_unix_ms);
+        // Failed claims open the matching deal's store URL once the catalog is
+        // available (equivalent to the React `openExternalUrl(deal.storeUrl)`).
+        if let Some(url) = take_pending_store_url(state, catalog) {
+            core.send(Command::OpenUrl { url });
+        }
     }
 
-    let core = ctx.core;
     let textures = &mut *ctx.textures;
-    let snapshot = ctx.state;
     let disable_tooltips = snapshot.preferences.disable_tooltips;
     let giveaways_len = snapshot
         .free_catalog
         .as_ref()
         .map(|c| c.giveaways.len())
         .unwrap_or(0);
+
+    // Reload the catalog when the UI language changes (React refetches on
+    // `lang` change). First frame just records the initial language.
+    let lang_key = lang_code(lang);
+    if should_reload_for_language(&mut state.last_requested_lang, lang_key) {
+        core.send(Command::LoadFreeGames {
+            force_refresh: false,
+        });
+    }
 
     // Auto-load once when entering with no catalog and nothing in flight.
     if !has_catalog && !loading && !state.auto_requested {
@@ -370,6 +429,7 @@ fn render_deal_card(
             };
             if button(ui, &claim_label, ButtonVariant::Primary, !claiming).clicked() {
                 state.claiming_app_id = Some(deal.app_id);
+                state.pending_open_store_app_id = None;
                 core.send(Command::ClaimFreeGame {
                     app_id: deal.app_id,
                     parent_app_id: deal.parent_app_id,
@@ -538,6 +598,9 @@ mod tests {
             trending_free: vec![trending],
         });
         snapshot.claiming_app_id = Some(10);
+        // Pretend the language was already requested so this render does not
+        // send a LoadFreeGames command (network) in the headless test.
+        state.last_requested_lang = Some("vi-VN".to_string());
         {
             let mut view = ViewCtx {
                 core: &core,
@@ -563,5 +626,172 @@ mod tests {
         }
         assert_eq!(state.last_catalog_key, Some(42));
         shutdown_core(core);
+    }
+
+    #[test]
+    fn language_reload_helper_initializes_then_detects_changes() {
+        let mut last = None;
+        assert!(!should_reload_for_language(&mut last, "vi-VN"));
+        assert_eq!(last.as_deref(), Some("vi-VN"));
+        assert!(!should_reload_for_language(&mut last, "vi-VN"));
+        assert!(should_reload_for_language(&mut last, "en-US"));
+        assert_eq!(last.as_deref(), Some("en-US"));
+        assert!(!should_reload_for_language(&mut last, "en-US"));
+        assert!(should_reload_for_language(&mut last, "vi-VN"));
+    }
+
+    #[test]
+    fn claim_store_url_prefers_deal_url_and_falls_back_when_missing() {
+        let mut catalog = FreeSteamEventsCatalog {
+            fetched_at_unix_ms: 1,
+            giveaways: vec![deal(10, "Giveaway")],
+            trending_free: vec![deal(20, "Trending")],
+        };
+        assert_eq!(
+            claim_store_url(&catalog, 10),
+            "https://store.steampowered.com/app/10/"
+        );
+        assert_eq!(
+            claim_store_url(&catalog, 20),
+            "https://store.steampowered.com/app/20/"
+        );
+        // Missing deal falls back to the canonical store URL.
+        assert_eq!(
+            claim_store_url(&catalog, 999),
+            "https://store.steampowered.com/app/999"
+        );
+        // Empty/whitespace store_url also falls back.
+        catalog.giveaways[0].store_url = "   ".to_string();
+        assert_eq!(
+            claim_store_url(&catalog, 10),
+            "https://store.steampowered.com/app/10"
+        );
+    }
+
+    #[test]
+    fn failed_claim_ingest_and_render_open_store_url_once_without_repeat() {
+        let catalog = FreeSteamEventsCatalog {
+            fetched_at_unix_ms: 7,
+            giveaways: vec![deal(10, "Giveaway")],
+            trending_free: vec![deal(20, "Trending")],
+        };
+        let ctx = egui::Context::default();
+        let mut textures = TextureCache::new(4);
+        let mut toasts = ToastStack::new(2);
+        let now = std::time::Instant::now();
+
+        // Failed claim event carries the app id that should open the store.
+        let failed = crate::ui::state::ingest_event(
+            crate::app::Event::ClaimResult {
+                app_id: 20,
+                success: false,
+                message: "not granted".to_string(),
+                should_open_store: true,
+            },
+            &ctx,
+            &mut textures,
+            &mut toasts,
+            now,
+        );
+        assert_eq!(failed.claim_store_app_id, Some(20));
+
+        // Success claim does not open the store.
+        let success = crate::ui::state::ingest_event(
+            crate::app::Event::ClaimResult {
+                app_id: 10,
+                success: true,
+                message: "granted".to_string(),
+                should_open_store: false,
+            },
+            &ctx,
+            &mut textures,
+            &mut toasts,
+            now,
+        );
+        assert_eq!(success.claim_store_app_id, None);
+
+        let mut state = FreeGamesState {
+            pending_open_store_app_id: failed.claim_store_app_id,
+            ..FreeGamesState::default()
+        };
+        // Pending lookup returns the deal URL exactly once and clears the id.
+        assert_eq!(
+            take_pending_store_url(&mut state, &catalog).as_deref(),
+            Some("https://store.steampowered.com/app/20/")
+        );
+        assert!(state.pending_open_store_app_id.is_none());
+        assert_eq!(take_pending_store_url(&mut state, &catalog), None);
+
+        // Rendering fixture with a pending store open clears it (sent to a dead
+        // Core handle so no browser process is spawned in the test).
+        let (dir, mut core) = spawn_core();
+        core.shutdown(Duration::from_secs(2));
+        let egui_ctx = egui::Context::default();
+        let theme = get_theme("default");
+        let mut textures = TextureCache::new(MAX_TEXTURES);
+        let mut toasts = ToastStack::new(3);
+        let mut open_settings = None;
+        let mut open_sam = None;
+        let mut route = crate::ui::views::AppRoute::FreeGames;
+        let mut search_open = false;
+        let mut quit_requested = false;
+        let snapshot = AppState {
+            free_catalog: Some(catalog),
+            ..AppState::default()
+        };
+        let mut render_state = FreeGamesState {
+            pending_open_store_app_id: Some(20),
+            ..FreeGamesState::default()
+        };
+        {
+            let mut view = ViewCtx {
+                core: &core,
+                state: &snapshot,
+                lang: Language::En,
+                theme,
+                textures: &mut textures,
+                toasts: &mut toasts,
+                open_settings: &mut open_settings,
+                open_sam: &mut open_sam,
+                route: &mut route,
+                search_open: &mut search_open,
+                quit_requested: &mut quit_requested,
+                data_dir: dir.path(),
+            };
+            let output = egui_ctx.run_ui(raw_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(ui, &mut view, &mut render_state);
+                });
+            });
+            assert!(!output.shapes.is_empty());
+            output.drop_without_applying_deltas();
+        }
+        assert!(render_state.pending_open_store_app_id.is_none());
+
+        // A second frame keeps it cleared (no repeated OpenUrl trigger).
+        render_state.pending_open_store_app_id = None;
+        {
+            let mut view = ViewCtx {
+                core: &core,
+                state: &snapshot,
+                lang: Language::En,
+                theme,
+                textures: &mut textures,
+                toasts: &mut toasts,
+                open_settings: &mut open_settings,
+                open_sam: &mut open_sam,
+                route: &mut route,
+                search_open: &mut search_open,
+                quit_requested: &mut quit_requested,
+                data_dir: dir.path(),
+            };
+            let output = egui_ctx.run_ui(raw_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(ui, &mut view, &mut render_state);
+                });
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert!(render_state.pending_open_store_app_id.is_none());
     }
 }

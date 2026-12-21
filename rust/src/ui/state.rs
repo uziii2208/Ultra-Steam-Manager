@@ -20,6 +20,8 @@ pub const TOAST_DURATION: Duration = Duration::from_secs(5);
 pub struct EventEffects {
     /// Core finished shutting down; the shell should close the viewport.
     pub shutdown_complete: bool,
+    /// A failed free-game claim asked the UI to open the store page for this app.
+    pub claim_store_app_id: Option<i32>,
 }
 
 /// All UI-only state owned by the shell and the individual views.
@@ -71,8 +73,9 @@ impl UiState {
 ///
 /// Core publishes every result into the snapshot and emits toasts itself, so
 /// specialized events (`LoginResult`, `SamLoaded`, `FreeGamesLoaded`, …) are
-/// ignored here; views only read the snapshot. `StateChanged` is likewise a
-/// no-op because the shell reads a fresh snapshot every frame.
+/// ignored here, except `ClaimResult` whose store-open intent is surfaced as a
+/// side effect; views otherwise read the snapshot. `StateChanged` is likewise
+/// a no-op because the shell reads a fresh snapshot every frame.
 pub fn ingest_event(
     event: Event,
     ctx: &egui::Context,
@@ -89,13 +92,22 @@ pub fn ingest_event(
         } => toasts.push(kind, title, message, now, TOAST_DURATION),
         Event::ImageLoaded { key, result } => textures.ingest(ctx, key, result),
         Event::ShutdownComplete => effects.shutdown_complete = true,
+        Event::ClaimResult {
+            app_id,
+            success,
+            should_open_store,
+            ..
+        } => {
+            if should_open_store && !success {
+                effects.claim_store_app_id = Some(app_id);
+            }
+        }
         Event::StateChanged
         | Event::LoginResult(_)
         | Event::LocalAccountsLoaded(_)
         | Event::SamLoaded { .. }
         | Event::SamCommitted { .. }
         | Event::SamReset { .. }
-        | Event::ClaimResult { .. }
         | Event::FreeGamesLoaded(_) => {}
     }
     effects
@@ -215,5 +227,57 @@ mod tests {
             now,
         );
         assert!(effects.shutdown_complete);
+        assert_eq!(effects.claim_store_app_id, None);
+    }
+
+    #[test]
+    fn ingest_claim_result_sets_store_open_only_for_failed_claim() {
+        let ctx = Context::default();
+        let mut textures = TextureCache::new(4);
+        let mut toasts = ToastStack::new(2);
+        let now = Instant::now();
+
+        let failed = ingest_event(
+            Event::ClaimResult {
+                app_id: 10,
+                success: false,
+                message: "already owned".to_string(),
+                should_open_store: true,
+            },
+            &ctx,
+            &mut textures,
+            &mut toasts,
+            now,
+        );
+        assert_eq!(failed.claim_store_app_id, Some(10));
+        assert!(!failed.shutdown_complete);
+
+        let err_failed = ingest_event(
+            Event::ClaimResult {
+                app_id: 11,
+                success: false,
+                message: "network error".to_string(),
+                should_open_store: true,
+            },
+            &ctx,
+            &mut textures,
+            &mut toasts,
+            now,
+        );
+        assert_eq!(err_failed.claim_store_app_id, Some(11));
+
+        let success = ingest_event(
+            Event::ClaimResult {
+                app_id: 12,
+                success: true,
+                message: "claimed".to_string(),
+                should_open_store: false,
+            },
+            &ctx,
+            &mut textures,
+            &mut toasts,
+            now,
+        );
+        assert_eq!(success.claim_store_app_id, None);
     }
 }

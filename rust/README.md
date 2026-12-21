@@ -107,8 +107,9 @@ Các lệnh:
 - `USM_STEAM_PATH` — đường dẫn cài đặt Steam (ghi đè dò tự động `~/.steam/...`,
   `~/.local/share/Steam`, ...).
 - `USM_VAULT_BACKEND=file` — buộc Secret Vault dùng key file
-  `<data_dir>/secrets.key` (mode `0600`) thay vì keyring Secret Service. Hữu ích
-  cho E2E/headless không có keyring.
+  `<data_dir>/secrets.key` (mode `0600`) thay vì keyring Secret Service, kể cả khi
+  keyring hoạt động. Khi keyring không khả dụng vault tự động fallback sang file
+  backend; biến này hữu ích cho E2E/headless muốn buộc file backend.
 
 ### E2E local (không cần quét QR)
 
@@ -292,8 +293,8 @@ Quy tắc:
   (status/config/stop/scan không cookie), không chạy unlocker/farmer thật lên
   tài khoản Steam (Ruling 18).
 - Mọi lệnh dùng chung `--data-dir <path>` (trước/sau command) và env
-  `USM_DATA_DIR`, `USM_STEAM_PATH`, `USM_VAULT_BACKEND=file` (bắt buộc cho
-  temp data dir không có keyring).
+  `USM_DATA_DIR`, `USM_STEAM_PATH`, `USM_VAULT_BACKEND=file` (nên đặt cho
+  temp data dir; nếu không có keyring vault cũng tự fallback file backend).
 
 ### E2E offline Phase 4 (không cần QR, không ghi dữ liệu Steam)
 
@@ -354,7 +355,9 @@ Cờ dòng lệnh:
 | `--verbose` | In thông tin khởi động (version + data dir) ra stderr; không ghi file log, không in secret. |
 
 Cờ lạ/thiếu giá trị `--data-dir` → in lỗi + usage ra stderr, exit code `2`.
-Nên dùng `USM_VAULT_BACKEND=file` khi chạy với data dir tạm/không có keyring.
+Vault dùng keyring Secret Service và tự động fallback sang file key khi keyring
+không khả dụng; đặt `USM_VAULT_BACKEND=file` để buộc dùng file backend (vd. data
+dir tạm/CI ngay cả khi keyring hoạt động).
 
 Đã có đủ các view: SignIn (Local/QR/Credentials + Steam Guard, saved accounts),
 Library/Favorites (virtualized, cover/banner, search VI không dấu, lọc/sort, actions,

@@ -1,5 +1,7 @@
 //! Game search and fuzzy matching.
 
+use std::cmp::Ordering;
+
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
@@ -43,6 +45,59 @@ pub fn normalize_vietnamese(input: &str) -> String {
     }
 
     out
+}
+
+fn trim_leading_zeros(chars: &[char]) -> &[char] {
+    let start = chars
+        .iter()
+        .position(|ch| *ch != '0')
+        .unwrap_or(chars.len());
+    &chars[start..]
+}
+
+/// Natural (numeric-aware) comparison of already-normalized character slices.
+///
+/// Unlike comparing normalized `String`s through [`normalize_vietnamese`] on
+/// every comparison, callers can precompute each key's character slice once so
+/// the sort comparator performs no allocations.
+pub fn natural_cmp_chars(ac: &[char], bc: &[char]) -> Ordering {
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < ac.len() && bi < bc.len() {
+        let ad = ac[ai].is_ascii_digit();
+        let bd = bc[bi].is_ascii_digit();
+        if ad && bd {
+            let a_start = ai;
+            while ai < ac.len() && ac[ai].is_ascii_digit() {
+                ai += 1;
+            }
+            let b_start = bi;
+            while bi < bc.len() && bc[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_num = &ac[a_start..ai];
+            let b_num = &bc[b_start..bi];
+            let a_trim = trim_leading_zeros(a_num);
+            let b_trim = trim_leading_zeros(b_num);
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim))
+                .then_with(|| a_num.len().cmp(&b_num.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            if ac[ai] != bc[bi] {
+                return ac[ai].cmp(&bc[bi]);
+            }
+            ai += 1;
+            bi += 1;
+        }
+    }
+    ac.len()
+        .saturating_sub(ai)
+        .cmp(&bc.len().saturating_sub(bi))
 }
 
 /// Character-based Levenshtein edit distance (two-row DP).

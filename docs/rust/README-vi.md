@@ -23,7 +23,8 @@ Phạm vi nền tảng: **Ubuntu/Linux desktop (X11 & Wayland)**. Không hỗ tr
 - Build: chỉ cần `rustup`/cargo + linker C; **không cần** GTK/WebKit/AppIndicator
   dev package. X11/Wayland/OpenGL được `winit`/`glutin` nạp động lúc chạy; binary
   release liên kết động chỉ với `libc`, `libssl`/`libcrypto`, `libdbus-1`,
-  `libsystemd`, `libz`/`libzstd` (kiểm tra bằng `ldd`).
+  `libsystemd`, `libz`/`libzstd`, `libgcc_s` (kiểm tra bằng `ldd`; X11/Wayland/GL
+  được nạp động lúc chạy).
 - Runtime desktop: OpenGL/EGL (Mesa hoặc driver NVIDIA/AMD), thư viện client X11
   hoặc Wayland (`libxkbcommon`, `libwayland-client`, ... có sẵn trên Ubuntu desktop)
   và một session D-Bus.
@@ -33,9 +34,10 @@ Phạm vi nền tảng: **Ubuntu/Linux desktop (X11 & Wayland)**. Không hỗ tr
     Trên GNOME không có extension tray, app tự fallback thu nhỏ + toast thay vì ẩn hẳn.
   - `rfd 0.18` dùng feature `xdg-portal` (không cần GTK): hộp thoại chọn ảnh nền cần
     desktop portal lúc chạy; nếu portal không có, app trả `None` an toàn.
-  - Secret vault: mặc định dùng keyring Secret Service (`gnome-keyring`/KWallet).
-    Trong môi trường không có keyring (headless/CI), đặt `USM_VAULT_BACKEND=file` để
-    dùng file key `<data_dir>/secrets.key` (mode `0600`).
+  - Secret vault: mặc định dùng keyring Secret Service (`gnome-keyring`/KWallet);
+    nếu keyring không khả dụng, vault tự động fallback sang file key
+    `<data_dir>/secrets.key` (mode `0600`). Đặt `USM_VAULT_BACKEND=file` để **buộc**
+    dùng file backend ngay cả khi keyring hoạt động (hữu ích cho data dir tạm/CI).
 - Tuỳ chọn: Steam Desktop Client (để dùng đăng nhập Local/gắn tài khoản local, đọc
   `loginusers.vdf`, ACF, library cache), Discord Desktop (cho Discord RPC qua Unix IPC
   socket).
@@ -95,8 +97,9 @@ Các biến môi trường liên quan:
 - `USM_DATA_DIR` — thư mục dữ liệu (preferences, sessions, cache, ảnh nền đã nhập,
   `secrets.key`).
 - `USM_VAULT_BACKEND=file` — buộc Secret Vault dùng file key
-  `<data_dir>/secrets.key` (mode `0600`) thay vì keyring Secret Service. Bắt buộc khi
-  chạy với data dir tạm/không có keyring.
+  `<data_dir>/secrets.key` (mode `0600`) thay vì keyring Secret Service, kể cả khi
+  keyring hoạt động. Khi keyring không khả dụng, vault tự động fallback sang file
+  backend; biến này chỉ cần khi muốn buộc dùng file backend (vd. data dir tạm/CI).
 - `USM_STEAM_PATH` — ghi đè đường dẫn cài đặt Steam khi dò tự động.
 
 Refresh token, Web API key và cookie `sessionid`/`steamLoginSecure` được mã hoá AEAD
@@ -108,7 +111,8 @@ thị trạng thái đã đặt/chưa đặt (masked) và ô nhập mới; khôn
 
 - **Đăng nhập** (`SignIn`): 3 tab Local / QR / Credentials. Hiển thị trạng thái Steam
   cài đặt/đang chạy, tài khoản local (badge Most Recent, timestamp), danh sách phiên đã
-  lưu (switch/sign out/remove), QR có regenerate/cancel, Steam Guard theo
+  lưu (switch/sign out/remove), QR có nút Regenerate (không có nút Cancel riêng — huỷ
+  phiên bằng cách chuyển sang tab khác hoặc khi phiên hết hạn/lỗi), Steam Guard theo
   `guardKind` (`device_code`, `email_code`, `device_confirm`) + hint; tự resume phiên
   đã lưu (refresh token) khi khởi động.
 - **Thư viện & Yêu thích**: lưới cover (600×900) hoặc banner, tìm kiếm tiếng Việt không
@@ -134,12 +138,12 @@ thị trạng thái đã đặt/chưa đặt (masked) và ô nhập mới; khôn
   queued/completed/drops phiên/next check), danh sách active/queued/completed; Start/
   Stop + Scan (scan thủ công).
 - **Auto-Idle**: chọn danh sách game tự động treo khi khởi động, bật/tắt, chọn tất cả,
-  chạy ngay, xoá hết; được lưu xuống `preferences.json` qua Core.
+  chạy ngay, xoá hết; được lưu xuống `user_lists.json` qua Core.
 - **Settings overlay 6 tab**:
   - *General*: language vi-VN/en-US, card style cover/banner, 4 toggle (close to tray,
     start minimized, anti-away, disable tooltips).
   - *Appearance*: 18 chủ đề (8 tĩnh + 10 animated) có preview stage bằng ambient canvas,
-    cường độ, FPS 24/30/60, mouse parallax/force motion, 9 font tiếng Việt, ảnh nền tùy
+    cường độ, FPS 24/30/60, mouse parallax, 9 font tiếng Việt, ảnh nền tùy
     chỉnh (chọn file qua rfd, xử lý/lưu vào data dir) + xoá.
   - *Discord*: bật/tắt, mode auto/custom, chọn game (tìm theo tên), custom state, show
     button, client id, mở Discord Developer Portal, lưu + sync, hiển thị trạng thái kết
@@ -157,11 +161,14 @@ thị trạng thái đã đặt/chưa đặt (masked) và ô nhập mới; khôn
   toast stack, modal xác nhận, tooltip theo preference.
 - **Tray & cửa sổ**: menu Open / Hide / Quit (icon `rust/assets/logo-64.png`), close-
   to-tray, start-minimized. Nếu tray không khả dụng (thiếu SNI watcher), đóng cửa sổ sẽ
-  thu nhỏ + toast thay vì ẩn hẳn; start-minimized cũng hiện cửa sổ + toast.
+  thu nhỏ; toast hướng dẫn xuất hiện ở khung hình hiển thị đầu tiên sau khi khôi phục
+  thay vì ẩn hẳn. start-minimized cũng hiện cửa sổ + toast (trừ khi Core khởi tạo lỗi:
+  cửa sổ vẫn hiện để thấy thông báo lỗi).
 - **Giao diện**: nền ambient vẽ bằng CPU `egui::Painter` (10 hiệu ứng animated theo
-  `shaderId`, có parallax và FPS cấu hình; tự dừng repaint khi ẩn/thu nhỏ/unfocused, trừ
-  khi bật force motion — vẫn dừng khi ẩn/thu nhỏ); 8 theme tĩnh và ảnh nền tùy chỉnh
-  không repaint animation; texture cache LRU ≤ 60 ảnh.
+  `shaderId`, có parallax và FPS cấu hình; tự dừng repaint khi ẩn/thu nhỏ; khi mất focus
+  vẫn chạy nếu preference nội bộ `ambientForceMotion` bật — mặc định bật và không có
+  control trong UI); 8 theme tĩnh và ảnh nền tùy chỉnh không repaint animation; texture
+  cache LRU ≤ 60 ảnh.
 
 ## Checklist kiểm thử live (thủ công trên máy Ubuntu)
 
@@ -182,7 +189,7 @@ export USM_DATA_DIR=/tmp/usm-gui-test USM_VAULT_BACKEND=file
 - [ ] **Khởi động / cờ CLI**: `--version`, `--help`, `--mem-report`,
   `--data-dir <path>`, `--verbose`; cờ lạ → exit 2.
 - [ ] **Đăng nhập QR**: quét QR bằng Steam Mobile, xác nhận trên điện thoại; app vào
-  main view. Thử Cancel rồi Regenerate QR.
+  main view. Thử chuyển tab để huỷ phiên rồi quay lại bấm Regenerate QR.
 - [ ] **Đăng nhập Credentials**: nhập username/password; xử lý 3 dạng Steam Guard
   (device code, email code, device confirm); sai mã hiện lỗi, không treo.
 - [ ] **Đăng nhập Local**: với Steam Client đang cài/chạy, chọn tài khoản local có badge
@@ -221,7 +228,8 @@ export USM_DATA_DIR=/tmp/usm-gui-test USM_VAULT_BACKEND=file
 
 Cách đo: build release, chạy với data dir tạm (không đăng nhập, không ghi Steam), đọc
 `VmRSS`/`VmHWM` từ `/proc/<pid>/status` của tiến trình chính (không cộng Steam/Discord);
-riêng `--mem-report` đo RSS của chính tiến trình CLI lúc in báo cáo:
+riêng `--mem-report` đo `VmRSS`/`VmHWM` của chính tiến trình CLI lúc in báo cáo (không
+khởi tạo GUI):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -305,8 +313,8 @@ hơn mục tiêu RAM; các số trên là số thật được báo cáo trung t
 Các điểm sau đã được ghi nhận từ Task 1–9 và giữ nguyên (không phải blocker tính năng):
 
 - SAM: thành tựu ẩn dùng nút spoiler bấm để hiện (không có blur như CSS); badge
-  protected chỉ hiện sau khi reveal; commit tab Stats xoá staged achievements chưa gửi;
-  draft stat giữ key không đổi; vài minor layout (chiều cao hàng cố định 62px).
+  protected chỉ hiện sau khi reveal; draft stat giữ key không đổi; vài minor layout
+  (chiều cao hàng cố định 62px).
 - Card Farmer: nút Scan dùng lại nhãn i18n `common.refresh`/`common.processing` (không
   có key riêng).
 - Sign In: checkbox "remember" chỉ là UI (Core/engine luôn lưu token phiên như cũ); lỗi
@@ -314,6 +322,8 @@ Các điểm sau đã được ghi nhận từ Task 1–9 và giữ nguyên (kh�
 - Settings: preview ảnh nền tùy chỉnh hiển thị đường dẫn + preview token/shader thay vì
   decode lại wallpaper (wallpaper thật do shell vẽ); font sample dùng `brand.tagline`
   (không có key riêng); badge Achieved dùng `✓` + `sam.lockedState`.
+- Theme/Settings: các màu pha trộn `color-mix`/alpha của bản CSS được xấp xỉ bằng phép
+  trộn alpha/lerp trong egui (không pixel-exact).
 - Timed Unlocker: draft min/max latching, recent unlocks UTC; nhãn "Xs" thay `mm:ss`.
 - Auto-Idle: điều kiện chọn tất cả; toggle vẫn bấm được trong lúc commit; idling list
   khi lọc chỉ còn game idle hiện Stop All; tên sort dùng so sánh tự nhiên gần giống
@@ -332,7 +342,7 @@ Các điểm sau đã được ghi nhận từ Task 1–9 và giữ nguyên (kh�
 | SAM 2 tab/rarity/hidden/protected/pending/confirm/stats | ✅ (virtualized; hidden dùng spoiler thay blur; protected badge+tooltip; pending summary; confirm modal 3 loại; stats edit+commit) |
 | Unlocker config/queue/status/recent | ✅ (min/max, idle/skip hidden, queue builder, start/stop, status tiles, recent 40) |
 | Farmer cookie warning/metrics/active/queued/completed | ✅ (cookie warning + Settings link, 5 metric tiles, 3 danh sách, Start/Stop/Scan) |
-| Auto-idle persist | ✅ (`Command::SetAutoIdle` → engine + `preferences.json`) |
+| Auto-idle persist | ✅ (`Command::SetAutoIdle` → engine + `user_lists.json`) |
 | Free games 2 section/claim/open/refresh | ✅ (Giveaways + Trending, claim, Store, refresh, ends-at, prices) |
 | Discord settings/status | ✅ (enable/mode/game picker/state/client id/portal/save/sync + live status) |
 | Settings 6 tab/18 theme previews/9 font/custom bg/language/toggles/masked secrets | ✅ (6 tab, 8+10 preset preview ambient, 9 font OFL, rfd background + xoá, vi/en, 4 toggle, secret masked + save/clear) |
