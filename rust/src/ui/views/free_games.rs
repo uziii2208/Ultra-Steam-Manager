@@ -2,10 +2,11 @@
 
 use eframe::egui::{self, Layout, RichText, Vec2};
 
-use crate::app::Command;
+use crate::app::{Command, CoreHandle};
 use crate::models::{FreeSteamDealItem, FreeSteamEventsCatalog};
 use crate::ui::i18n::{t, tf, Language};
 use crate::ui::images::{url_hash, ImageKey, ImageSource};
+use crate::ui::texture_cache::TextureCache;
 use crate::ui::views::library::grid_columns;
 use crate::ui::views::ViewCtx;
 use crate::ui::widgets::{self, button, game_artwork, ButtonVariant};
@@ -63,7 +64,6 @@ pub fn section_deals(
 pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut FreeGamesState) {
     let lang = ctx.lang;
     let loading = ctx.state.free_games_loading;
-    let catalog = ctx.state.free_catalog.clone();
     let snapshot_claiming = ctx.state.claiming_app_id;
     let claim_seq = ctx.state.claim_result_seq;
 
@@ -72,159 +72,191 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut FreeGamesState
         state.last_claim_seq = claim_seq;
         state.claiming_app_id = None;
     }
-    if let Some(catalog) = &catalog {
+    let has_catalog = ctx.state.free_catalog.is_some();
+    if let Some(catalog) = &ctx.state.free_catalog {
         state.last_catalog_key = Some(catalog.fetched_at_unix_ms);
     }
 
+    let core = ctx.core;
+    let textures = &mut *ctx.textures;
+    let snapshot = ctx.state;
+    let disable_tooltips = snapshot.preferences.disable_tooltips;
+    let giveaways_len = snapshot
+        .free_catalog
+        .as_ref()
+        .map(|c| c.giveaways.len())
+        .unwrap_or(0);
+
     // Auto-load once when entering with no catalog and nothing in flight.
-    if catalog.is_none() && !loading && !state.auto_requested {
+    if !has_catalog && !loading && !state.auto_requested {
         state.auto_requested = true;
-        ctx.core.send(Command::LoadFreeGames {
+        core.send(Command::LoadFreeGames {
             force_refresh: false,
         });
     }
 
-    let giveaways = catalog
-        .as_ref()
-        .map(|c| section_deals(c, DealsSection::Giveaways).to_vec())
-        .unwrap_or_default();
-    let trending = catalog
-        .as_ref()
-        .map(|c| section_deals(c, DealsSection::Trending).to_vec())
-        .unwrap_or_default();
-
-    // Header banner.
-    egui::Frame::new()
-        .fill(ui.visuals().widgets.inactive.weak_bg_fill)
-        .stroke(egui::Stroke::new(
-            1.0,
-            ui.visuals().widgets.inactive.bg_stroke.color,
-        ))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(12))
+    // A single vertical scroll area wraps the whole view so both the giveaways
+    // and trending sections scroll together and the trending section is never
+    // clipped below the viewport.
+    egui::ScrollArea::vertical()
+        .id_salt("free-games-scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
+            // Header banner.
+            egui::Frame::new()
+                .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    ui.visuals().widgets.inactive.bg_stroke.color,
+                ))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.heading(t(lang, "freeGames.title"));
-                        if !giveaways.is_empty() {
-                            ui.label(
-                                RichText::new(format!("{} HOT", giveaways.len()))
-                                    .monospace()
-                                    .strong(),
-                            );
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.heading(t(lang, "freeGames.title"));
+                                if giveaways_len > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{giveaways_len} HOT"))
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                }
+                            });
+                            ui.label(RichText::new(t(lang, "freeGames.subtitle")).weak());
+                        });
+                        if button(
+                            ui,
+                            &t(lang, "freeGames.refreshButton"),
+                            ButtonVariant::Secondary,
+                            !loading,
+                        )
+                        .clicked()
+                        {
+                            core.send(Command::LoadFreeGames {
+                                force_refresh: true,
+                            });
                         }
                     });
-                    ui.label(RichText::new(t(lang, "freeGames.subtitle")).weak());
+                    if loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(t(lang, "common.loading"));
+                        });
+                    }
                 });
-                if button(
-                    ui,
-                    &t(lang, "freeGames.refreshButton"),
-                    ButtonVariant::Secondary,
-                    !loading,
-                )
-                .clicked()
-                {
-                    ctx.core.send(Command::LoadFreeGames {
-                        force_refresh: true,
-                    });
-                }
-            });
-            if loading {
+
+            ui.add_space(10.0);
+
+            let catalog = snapshot.free_catalog.as_ref();
+
+            // Section 1: giveaways.
+            ui.heading(t(lang, "freeGames.giveawaysTitle"));
+            ui.add_space(4.0);
+            if loading && catalog.is_none() {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(t(lang, "common.loading"));
                 });
+            } else if giveaways_len == 0 {
+                ui.label(RichText::new(t(lang, "freeGames.giveawaysEmpty")).weak());
+            } else if let Some(catalog) = catalog {
+                render_deals_grid(
+                    ui,
+                    core,
+                    textures,
+                    state,
+                    &catalog.giveaways,
+                    true,
+                    lang,
+                    snapshot_claiming,
+                    disable_tooltips,
+                );
+            }
+
+            // Section 2: trending (shown only when there are deals, matching TS).
+            if let Some(catalog) = catalog {
+                if !catalog.trending_free.is_empty() {
+                    ui.add_space(12.0);
+                    ui.heading(t(lang, "freeGames.trendingTitle"));
+                    ui.add_space(4.0);
+                    render_deals_grid(
+                        ui,
+                        core,
+                        textures,
+                        state,
+                        &catalog.trending_free,
+                        false,
+                        lang,
+                        snapshot_claiming,
+                        disable_tooltips,
+                    );
+                }
             }
         });
-
-    ui.add_space(10.0);
-
-    // Section 1: giveaways.
-    ui.heading(t(lang, "freeGames.giveawaysTitle"));
-    ui.add_space(4.0);
-    if loading && catalog.is_none() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(t(lang, "common.loading"));
-        });
-    } else if giveaways.is_empty() {
-        ui.label(RichText::new(t(lang, "freeGames.giveawaysEmpty")).weak());
-    } else {
-        render_deals_grid(ui, ctx, state, &giveaways, true, lang, snapshot_claiming);
-    }
-
-    // Section 2: trending (shown only when there are deals, matching TS).
-    if !trending.is_empty() {
-        ui.add_space(12.0);
-        ui.heading(t(lang, "freeGames.trendingTitle"));
-        ui.add_space(4.0);
-        render_deals_grid(ui, ctx, state, &trending, false, lang, snapshot_claiming);
-    }
 }
 
 const CARD_MIN_WIDTH: f32 = 340.0;
 const CARD_SPACING: f32 = 16.0;
 
+#[allow(clippy::too_many_arguments)]
 fn render_deals_grid(
     ui: &mut egui::Ui,
-    ctx: &mut ViewCtx<'_>,
+    core: &CoreHandle,
+    textures: &mut TextureCache,
     state: &mut FreeGamesState,
     deals: &[FreeSteamDealItem],
     is_giveaway: bool,
     lang: Language,
     snapshot_claiming: Option<i32>,
+    disable_tooltips: bool,
 ) {
     let available = ui.available_width().max(CARD_MIN_WIDTH);
     let cols = grid_columns(available, CARD_MIN_WIDTH, CARD_SPACING).max(1);
     let col_w =
         ((available - CARD_SPACING * (cols.saturating_sub(1) as f32)) / cols as f32).max(240.0);
 
-    egui::ScrollArea::vertical()
-        .id_salt(if is_giveaway {
-            "free-giveaways-scroll"
-        } else {
-            "free-trending-scroll"
-        })
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for row in deals.chunks(cols) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = CARD_SPACING;
-                    for deal in row {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(col_w, 10.0),
-                            Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                render_deal_card(
-                                    ui,
-                                    ctx,
-                                    state,
-                                    deal,
-                                    is_giveaway,
-                                    lang,
-                                    col_w,
-                                    snapshot_claiming,
-                                );
-                            },
+    for row in deals.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_SPACING;
+            for deal in row {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 10.0),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_deal_card(
+                            ui,
+                            core,
+                            textures,
+                            state,
+                            deal,
+                            is_giveaway,
+                            lang,
+                            col_w,
+                            snapshot_claiming,
+                            disable_tooltips,
                         );
-                    }
-                });
-                ui.add_space(CARD_SPACING * 0.5);
+                    },
+                );
             }
         });
+        ui.add_space(CARD_SPACING * 0.5);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_deal_card(
     ui: &mut egui::Ui,
-    ctx: &mut ViewCtx<'_>,
+    core: &CoreHandle,
+    textures: &mut TextureCache,
     state: &mut FreeGamesState,
     deal: &FreeSteamDealItem,
     is_giveaway: bool,
     lang: Language,
     card_w: f32,
     snapshot_claiming: Option<i32>,
+    disable_tooltips: bool,
 ) {
     let visuals = ui.visuals().clone();
     let border = if is_giveaway {
@@ -252,8 +284,8 @@ fn render_deal_card(
         if let Some(url) = image_url {
             game_artwork(
                 ui,
-                ctx.textures,
-                ctx.core,
+                textures,
+                core,
                 ImageKey::Remote {
                     url_hash: url_hash(&url),
                 },
@@ -338,7 +370,7 @@ fn render_deal_card(
             };
             if button(ui, &claim_label, ButtonVariant::Primary, !claiming).clicked() {
                 state.claiming_app_id = Some(deal.app_id);
-                ctx.core.send(Command::ClaimFreeGame {
+                core.send(Command::ClaimFreeGame {
                     app_id: deal.app_id,
                     parent_app_id: deal.parent_app_id,
                 });
@@ -346,15 +378,10 @@ fn render_deal_card(
 
             let store_resp = button(ui, "Store", ButtonVariant::Secondary, true);
             let store_tip = t(lang, "freeGames.openStoreButton");
-            if widgets::tooltip(
-                !ctx.state.preferences.disable_tooltips,
-                store_resp,
-                &store_tip,
-            )
-            .clicked()
+            if widgets::tooltip(disable_tooltips, store_resp, &store_tip).clicked()
                 && !deal.store_url.trim().is_empty()
             {
-                ctx.core.send(Command::OpenUrl {
+                core.send(Command::OpenUrl {
                     url: deal.store_url.clone(),
                 });
             }

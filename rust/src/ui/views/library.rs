@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 
@@ -238,18 +238,17 @@ pub fn visible_row_range(
         return 0..0;
     }
     if !row_height.is_finite() || row_height <= 0.0 {
-        return 0..total_rows;
+        return 0..0;
+    }
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 0..0;
     }
     let offset = if scroll_offset.is_finite() {
         scroll_offset.max(0.0)
     } else {
         0.0
     };
-    let viewport = if viewport_height.is_finite() {
-        viewport_height.max(0.0)
-    } else {
-        0.0
-    };
+    let viewport = viewport_height;
     let first = (offset / row_height).floor().max(0.0) as usize;
     if first >= total_rows {
         return total_rows..total_rows;
@@ -349,11 +348,16 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
     } else {
         idling.current_batch_app_ids.clone()
     };
-    let pinned_app_id = if prefs.discord_rpc_mode == "custom" {
+    let pinned_app_id = if prefs.discord_rpc_enabled && prefs.discord_rpc_mode == "custom" {
         prefs.discord_rpc_custom_app_id
     } else {
         None
     };
+    // keep idle elapsed badges and the batch countdown ticking while idling;
+    // Core's 1s tick only repaints when the idling status actually changes.
+    if !idling.active_app_ids.is_empty() || idling.batch_count > 1 {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
     let now = now_ms();
 
     // Free giveaway alert banner (library scope only).
@@ -687,7 +691,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &mut ViewCtx<'_>, state: &mut LibraryState) 
                                     in_auto_idle,
                                     started_at,
                                     now,
-                                    auto_idle_ids.clone(),
+                                    &auto_idle_ids,
                                     auto_idle_enabled,
                                 );
                             },
@@ -715,7 +719,7 @@ fn render_game_card(
     in_auto_idle: bool,
     started_at_ms: Option<i64>,
     now_ms: i64,
-    auto_idle_ids: Vec<i32>,
+    auto_idle_ids: &[i32],
     auto_idle_enabled: bool,
 ) {
     let visuals = ui.visuals().clone();
@@ -889,7 +893,7 @@ fn render_game_card(
                 true,
             );
             if widgets::tooltip(!disable_tooltips, auto_resp, &auto_tip).clicked() {
-                let mut next = auto_idle_ids;
+                let mut next = auto_idle_ids.to_vec();
                 if let Some(pos) = next.iter().position(|id| *id == game.app_id) {
                     next.remove(pos);
                 } else {
@@ -1174,8 +1178,15 @@ mod tests {
         assert_eq!(visible_row_range(900.0, 250.0, 100.0, 10), 9..10);
         // Past the end clamps to an empty range at total_rows.
         assert_eq!(visible_row_range(5000.0, 250.0, 100.0, 10), 10..10);
-        // Negative offset and viewport clamp to the start.
-        assert_eq!(visible_row_range(-50.0, -20.0, 100.0, 4), 0..1);
+        // Negative offset clamps to the start; non-positive viewport is empty.
+        assert_eq!(visible_row_range(-50.0, 100.0, 100.0, 4), 0..1);
+        assert_eq!(visible_row_range(0.0, 0.0, 100.0, 4), 0..0);
+        assert_eq!(visible_row_range(0.0, -20.0, 100.0, 4), 0..0);
+        assert_eq!(visible_row_range(0.0, f32::NAN, 100.0, 4), 0..0);
+        // Invalid row heights never fall back to rendering every row.
+        assert_eq!(visible_row_range(0.0, 100.0, 0.0, 4), 0..0);
+        assert_eq!(visible_row_range(0.0, 100.0, -10.0, 4), 0..0);
+        assert_eq!(visible_row_range(0.0, 100.0, f32::NAN, 4), 0..0);
     }
 
     #[test]
