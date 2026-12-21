@@ -11,11 +11,15 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
+use ultra_steam_manager::models::QueuedGameRef;
 use ultra_steam_manager::secrets::SecretVault;
 use ultra_steam_manager::services::artwork::ArtResolved;
+use ultra_steam_manager::services::card_farmer::CardFarmer;
+use ultra_steam_manager::services::discord_rpc::DiscordRpcService;
 use ultra_steam_manager::services::free_games::FreeGamesService;
 use ultra_steam_manager::services::http::HttpClient;
 use ultra_steam_manager::services::local_steam::LocalSteam;
+use ultra_steam_manager::services::timed_unlocker::TimedUnlocker;
 use ultra_steam_manager::steam::engine::{QrLoginState, SteamEngine};
 use ultra_steam_manager::storage::{default_data_dir, Storage};
 
@@ -51,7 +55,16 @@ commands:
   idle-stop
   free-games [--refresh]
   claim <appId> [--parent <parentAppId>]
-  art <appId> [cover|header|hero]";
+  art <appId> [cover|header|hero]
+  discord-status
+  unlocker-status
+  unlocker-config --min <n> --max <n> [--no-idle] [--skip-hidden] [--queue] <appId...>
+  unlocker-start [--seconds <n>]
+  unlocker-stop
+  farmer-status
+  farmer-scan
+  farmer-start
+  farmer-stop";
 
 #[derive(Debug, PartialEq)]
 enum CliCommand {
@@ -110,6 +123,23 @@ enum CliCommand {
         app_id: i32,
         kind: String,
     },
+    DiscordStatus,
+    UnlockerStatus,
+    UnlockerConfig {
+        min_sec: i32,
+        max_sec: i32,
+        idle: bool,
+        skip_hidden: bool,
+        queue: Vec<i32>,
+    },
+    UnlockerStart {
+        seconds: u64,
+    },
+    UnlockerStop,
+    FarmerStatus,
+    FarmerScan,
+    FarmerStart,
+    FarmerStop,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), String> {
@@ -259,6 +289,15 @@ fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), Stri
             .map(|refresh| CliCommand::FreeGames { refresh })?,
         "claim" => parse_claim(tail)?,
         "art" => parse_art(tail)?,
+        "discord-status" => parse_no_args("discord-status", tail, CliCommand::DiscordStatus)?,
+        "unlocker-status" => parse_no_args("unlocker-status", tail, CliCommand::UnlockerStatus)?,
+        "unlocker-config" => parse_unlocker_config(tail)?,
+        "unlocker-start" => parse_unlocker_start(tail)?,
+        "unlocker-stop" => parse_no_args("unlocker-stop", tail, CliCommand::UnlockerStop)?,
+        "farmer-status" => parse_no_args("farmer-status", tail, CliCommand::FarmerStatus)?,
+        "farmer-scan" => parse_no_args("farmer-scan", tail, CliCommand::FarmerScan)?,
+        "farmer-start" => parse_no_args("farmer-start", tail, CliCommand::FarmerStart)?,
+        "farmer-stop" => parse_no_args("farmer-stop", tail, CliCommand::FarmerStop)?,
         other => return Err(format!("unknown command: {other}\n{USAGE}")),
     };
 
@@ -360,6 +399,97 @@ fn parse_art(tail: &[&str]) -> Result<CliCommand, String> {
         }
     };
     Ok(CliCommand::Art { app_id, kind })
+}
+
+fn parse_no_args(command: &str, tail: &[&str], value: CliCommand) -> Result<CliCommand, String> {
+    if let Some(extra) = tail.first() {
+        return Err(format!("{command} takes no arguments: {extra}"));
+    }
+    Ok(value)
+}
+
+fn parse_unlocker_config(tail: &[&str]) -> Result<CliCommand, String> {
+    let mut min_sec: Option<i32> = None;
+    let mut max_sec: Option<i32> = None;
+    let mut idle = true;
+    let mut skip_hidden = false;
+    let mut queue: Vec<i32> = Vec::new();
+    let mut index = 0;
+    while index < tail.len() {
+        match tail[index] {
+            "--min" => {
+                let Some(value) = tail.get(index + 1) else {
+                    return Err("--min requires a value".to_string());
+                };
+                let parsed = value
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid min seconds: {value}"))?;
+                min_sec = Some(parsed);
+                index += 2;
+            }
+            "--max" => {
+                let Some(value) = tail.get(index + 1) else {
+                    return Err("--max requires a value".to_string());
+                };
+                let parsed = value
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid max seconds: {value}"))?;
+                max_sec = Some(parsed);
+                index += 2;
+            }
+            "--no-idle" => {
+                idle = false;
+                index += 1;
+            }
+            "--skip-hidden" => {
+                skip_hidden = true;
+                index += 1;
+            }
+            "--queue" => {
+                index += 1;
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("unknown argument for unlocker-config: {arg}"));
+            }
+            app => {
+                queue.push(parse_positive_i32(app, "app id")?);
+                index += 1;
+            }
+        }
+    }
+    let Some(min_sec) = min_sec else {
+        return Err("unlocker-config requires --min <n>".to_string());
+    };
+    let Some(max_sec) = max_sec else {
+        return Err("unlocker-config requires --max <n>".to_string());
+    };
+    Ok(CliCommand::UnlockerConfig {
+        min_sec,
+        max_sec,
+        idle,
+        skip_hidden,
+        queue,
+    })
+}
+
+fn parse_unlocker_start(tail: &[&str]) -> Result<CliCommand, String> {
+    let mut seconds: u64 = 0;
+    let mut index = 0;
+    while index < tail.len() {
+        match tail[index] {
+            "--seconds" => {
+                let Some(value) = tail.get(index + 1) else {
+                    return Err("--seconds requires a value".to_string());
+                };
+                seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid seconds: {value}"))?;
+                index += 2;
+            }
+            other => return Err(format!("unknown argument for unlocker-start: {other}")),
+        }
+    }
+    Ok(CliCommand::UnlockerStart { seconds })
 }
 
 fn parse_login(tail: &[&str]) -> Result<CliCommand, String> {
@@ -485,8 +615,8 @@ async fn run(data_dir: PathBuf, command: CliCommand) -> Result<ExitCode, String>
         CliCommand::Accounts => run_accounts(&storage, &local_steam),
         CliCommand::FreeGames { refresh } => run_free_games(&storage, http, refresh).await,
         other => {
-            let engine = SteamEngine::new(storage, local_steam);
-            let result = run_with_engine(&engine, other).await;
+            let engine = SteamEngine::new(storage.clone(), local_steam);
+            let result = run_with_engine(&engine, &storage, &http, other).await;
             engine.shutdown().await;
             result
         }
@@ -526,6 +656,8 @@ fn run_accounts(storage: &Storage, local_steam: &LocalSteam) -> Result<ExitCode,
 
 async fn run_with_engine(
     engine: &Arc<SteamEngine>,
+    storage: &Arc<Storage>,
+    http: &HttpClient,
     command: CliCommand,
 ) -> Result<ExitCode, String> {
     match command {
@@ -682,6 +814,104 @@ async fn run_with_engine(
                 None => serde_json::Value::Null,
             };
             print_json(&payload)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::DiscordStatus => {
+            let service = DiscordRpcService::new(
+                http.clone(),
+                storage.clone(),
+                engine.clone(),
+                engine.artwork(),
+            );
+            service.trigger_sync();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let status = service.get_status();
+            service.shutdown().await;
+            print_json(&status)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::UnlockerStatus => {
+            let service = TimedUnlocker::new(engine.clone(), storage.clone());
+            let state = service.get_state();
+            print_json(&state)?;
+            service.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::UnlockerConfig {
+            min_sec,
+            max_sec,
+            idle,
+            skip_hidden,
+            queue,
+        } => {
+            let queue = queue
+                .into_iter()
+                .map(|app_id| QueuedGameRef {
+                    app_id,
+                    name: engine.get_known_game_name(app_id),
+                })
+                .collect();
+            let service = TimedUnlocker::new(engine.clone(), storage.clone());
+            let state = service
+                .update_config(queue, min_sec, max_sec, idle, skip_hidden)
+                .map_err(|err| err.to_string())?;
+            print_json(&state)?;
+            service.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::UnlockerStart { seconds } => {
+            auto_resume(engine).await?;
+            let service = TimedUnlocker::new(engine.clone(), storage.clone());
+            let initial = service.start().map_err(|err| err.to_string())?;
+            if seconds > 0 {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+            }
+            let final_state = service.stop().await;
+            service.shutdown().await;
+            print_json(&json!({ "initial": initial, "final": final_state }))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::UnlockerStop => {
+            let service = TimedUnlocker::new(engine.clone(), storage.clone());
+            let state = service.stop().await;
+            print_json(&state)?;
+            service.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::FarmerStatus => {
+            let farmer = CardFarmer::new(engine.clone(), storage.clone(), http.clone());
+            let state = farmer.get_state();
+            print_json(&state)?;
+            farmer.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::FarmerScan => {
+            let farmer = CardFarmer::new(engine.clone(), storage.clone(), http.clone());
+            let state = farmer.scan_badge_drops().await;
+            print_json(&state)?;
+            farmer.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::FarmerStart => {
+            auto_resume(engine).await?;
+            let farmer = CardFarmer::new(engine.clone(), storage.clone(), http.clone());
+            let state = match farmer.start().await {
+                Ok(state) => state,
+                Err(err) => {
+                    farmer.shutdown().await;
+                    return Err(err.to_string());
+                }
+            };
+            print_json(&state)?;
+            farmer.stop().await;
+            farmer.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::FarmerStop => {
+            let farmer = CardFarmer::new(engine.clone(), storage.clone(), http.clone());
+            let state = farmer.stop().await;
+            print_json(&state)?;
+            farmer.shutdown().await;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -1096,5 +1326,195 @@ mod tests {
         assert!(p(&["art", "730", "banner"]).is_err());
         assert!(p(&["art", "730", "unknown"]).is_err());
         assert!(p(&["art", "730", ""]).is_err());
+    }
+
+    #[test]
+    fn parses_phase4_commands_and_flags() {
+        assert_eq!(
+            p(&["discord-status"]).unwrap(),
+            (None, CliCommand::DiscordStatus)
+        );
+        assert_eq!(
+            p(&["unlocker-status"]).unwrap(),
+            (None, CliCommand::UnlockerStatus)
+        );
+        assert_eq!(
+            p(&["unlocker-stop"]).unwrap(),
+            (None, CliCommand::UnlockerStop)
+        );
+        assert_eq!(
+            p(&["farmer-status"]).unwrap(),
+            (None, CliCommand::FarmerStatus)
+        );
+        assert_eq!(p(&["farmer-scan"]).unwrap(), (None, CliCommand::FarmerScan));
+        assert_eq!(
+            p(&["farmer-start"]).unwrap(),
+            (None, CliCommand::FarmerStart)
+        );
+        assert_eq!(p(&["farmer-stop"]).unwrap(), (None, CliCommand::FarmerStop));
+        assert_eq!(
+            p(&["unlocker-start"]).unwrap(),
+            (None, CliCommand::UnlockerStart { seconds: 0 })
+        );
+        assert_eq!(
+            p(&["unlocker-start", "--seconds", "15"]).unwrap(),
+            (None, CliCommand::UnlockerStart { seconds: 15 })
+        );
+        assert_eq!(
+            p(&["unlocker-start", "--seconds", "0"]).unwrap(),
+            (None, CliCommand::UnlockerStart { seconds: 0 })
+        );
+        assert_eq!(
+            p(&[
+                "unlocker-config",
+                "--min",
+                "10",
+                "--max",
+                "20",
+                "--queue",
+                "730",
+                "2406770"
+            ])
+            .unwrap(),
+            (
+                None,
+                CliCommand::UnlockerConfig {
+                    min_sec: 10,
+                    max_sec: 20,
+                    idle: true,
+                    skip_hidden: false,
+                    queue: vec![730, 2406770]
+                }
+            )
+        );
+        assert_eq!(
+            p(&["unlocker-config", "--min", "10", "--max", "20", "730"]).unwrap(),
+            (
+                None,
+                CliCommand::UnlockerConfig {
+                    min_sec: 10,
+                    max_sec: 20,
+                    idle: true,
+                    skip_hidden: false,
+                    queue: vec![730]
+                }
+            )
+        );
+        assert_eq!(
+            p(&[
+                "unlocker-config",
+                "--min",
+                "0",
+                "--max",
+                "-5",
+                "--no-idle",
+                "--skip-hidden",
+                "730"
+            ])
+            .unwrap(),
+            (
+                None,
+                CliCommand::UnlockerConfig {
+                    min_sec: 0,
+                    max_sec: -5,
+                    idle: false,
+                    skip_hidden: true,
+                    queue: vec![730]
+                }
+            )
+        );
+        assert_eq!(
+            p(&["unlocker-config", "--min", "10", "--max", "20"]).unwrap(),
+            (
+                None,
+                CliCommand::UnlockerConfig {
+                    min_sec: 10,
+                    max_sec: 20,
+                    idle: true,
+                    skip_hidden: false,
+                    queue: vec![]
+                }
+            )
+        );
+        assert_eq!(
+            p(&[
+                "--data-dir",
+                "/tmp/d",
+                "unlocker-config",
+                "--min",
+                "5",
+                "--max",
+                "8",
+                "--queue",
+                "10"
+            ])
+            .unwrap(),
+            (
+                Some(PathBuf::from("/tmp/d")),
+                CliCommand::UnlockerConfig {
+                    min_sec: 5,
+                    max_sec: 8,
+                    idle: true,
+                    skip_hidden: false,
+                    queue: vec![10]
+                }
+            )
+        );
+        assert_eq!(
+            p(&["discord-status", "--data-dir", "/tmp/d"]).unwrap(),
+            (Some(PathBuf::from("/tmp/d")), CliCommand::DiscordStatus)
+        );
+        assert_eq!(
+            p(&["farmer-start", "--data-dir", "/tmp/d"]).unwrap(),
+            (Some(PathBuf::from("/tmp/d")), CliCommand::FarmerStart)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_phase4_arguments() {
+        for command in [
+            "discord-status",
+            "unlocker-status",
+            "unlocker-stop",
+            "farmer-status",
+            "farmer-scan",
+            "farmer-start",
+            "farmer-stop",
+        ] {
+            assert!(
+                p(&[command, "extra"]).is_err(),
+                "{command} should reject extra"
+            );
+        }
+        assert!(p(&["unlocker-config"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10"]).is_err());
+        assert!(p(&["unlocker-config", "--max", "20"]).is_err());
+        assert!(p(&["unlocker-config", "--min"]).is_err());
+        assert!(p(&["unlocker-config", "--max"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "abc", "--max", "20"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max", "x"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "--max", "20"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max", "20", "--unknown"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max", "20", "--idle"]).is_err());
+        assert!(p(&[
+            "unlocker-config",
+            "--min",
+            "10",
+            "--max",
+            "20",
+            "--queue",
+            "0"
+        ])
+        .is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max", "20", "-1"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max", "20", "abc"]).is_err());
+        assert!(p(&["unlocker-config", "--min", "10", "--max", "20", ""]).is_err());
+        assert!(p(&["unlocker-start", "--seconds"]).is_err());
+        assert!(p(&["unlocker-start", "--seconds", "abc"]).is_err());
+        assert!(p(&["unlocker-start", "--seconds", "-1"]).is_err());
+        assert!(p(&["unlocker-start", "--seconds", "1.5"]).is_err());
+        assert!(p(&["unlocker-start", "5"]).is_err());
+        assert!(p(&["unlocker-start", "--unknown"]).is_err());
     }
 }

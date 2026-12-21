@@ -241,3 +241,87 @@ cargo run --bin usm_cli -- sam-unlock <appId> <achievementId>
 cargo run --bin usm_cli -- sam-lock <appId> <achievementId>
 cargo run --bin usm_cli -- sam-stat <appId> <statId> <value>
 ```
+
+## Headless CLI — lệnh Phase 4 (Discord RPC, Timed Unlocker, Card Farmer)
+
+Bổ sung các lệnh điều khiển/kiểm tra ba dịch vụ nền Phase 4 vào `usm_cli`:
+Discord Rich Presence (Unix IPC), Timed Achievement Unlocker và Card Farmer.
+Mọi kết quả vẫn in JSON pretty ra stdout (camelCase), lỗi ra stderr, exit code
+`0` thành công / `1` lỗi runtime / `2` lỗi cú pháp. Cookie
+(`sessionid`, `steamLoginSecure`) và secret không bao giờ được in ra.
+
+### Các lệnh mới
+
+| Lệnh | Mô tả | Output JSON |
+|---|---|---|
+| `discord-status` | Đồng bộ Discord RPC một lần rồi in trạng thái (không tự resume tài khoản) | `DiscordRpcStatus` (`enabled`, `connected`, `activeGameAppId?`, `activeGameName?`, `statusMessage`) |
+| `unlocker-status` | In trạng thái Timed Unlocker đang lưu | `TimedUnlockerState` |
+| `unlocker-config --min <n> --max <n> [--no-idle] [--skip-hidden] [--queue] <appId...>` | Cấu hình interval (giây) và hàng đợi game; `--no-idle` tắt treo game khi mở khoá (mặc định bật), `--skip-hidden` bỏ qua achievement ẩn; `--queue` là marker tuỳ chọn trước danh sách app id | `TimedUnlockerState` sau khi lưu |
+| `unlocker-start [--seconds <n>]` | Tự resume, chạy Timed Unlocker, giữ `n` giây (mặc định 0) rồi dừng và tắt hẳn | `{ "initial": TimedUnlockerState, "final": TimedUnlockerState }` |
+| `unlocker-stop` | Dừng Timed Unlocker (tiến trình mới nên trạng thái là `isRunning: false`) | `TimedUnlockerState` |
+| `farmer-status` | In trạng thái Card Farmer (không tự resume) | `CardFarmerState` |
+| `farmer-scan` | Quét badge drops một lần (không tự resume; không có cookie thì trả `hasCommunityCookies: false` và không gọi mạng) | `CardFarmerState` |
+| `farmer-start` | Tự resume, chạy Card Farmer một lần rồi dừng/tắt; thiếu cookie hoặc tài khoản → lỗi và exit `1` | `CardFarmerState` |
+| `farmer-stop` | Dừng Card Farmer | `CardFarmerState` |
+
+Quy tắc:
+
+- `unlocker-config`: `--min`/`--max` nhận mọi số nguyên `i32` (kể cả `0`/âm —
+  service tự clamp/mặc định: min mặc định 30 trong khoảng 5..3600, max mặc định
+  90 trong khoảng min..7200). Thiếu hoặc sai giá trị số, app id không phải số
+  nguyên dương, cờ lạ → lỗi cú pháp (exit `2`). Queue rỗng hợp lệ. Tên game lấy
+  từ engine (tiến trình mới thường là `App <id>`).
+- `unlocker-start`: `--seconds` phải là số nguyên không âm; thiếu giá trị, số âm
+  hoặc cờ lạ → lỗi cú pháp. Lệnh gọi `start()` trước nên khi chưa đăng nhập sẽ
+  lỗi tiếng Việt (`Vui lòng đăng nhập tài khoản Steam trước khi chạy Mở khóa hẹn giờ.`)
+  và exit `1`; khi hàng đợi rỗng cũng exit `1`.
+- `discord-status` không cần tài khoản Steam. Nếu Discord RPC bị tắt trong
+  preferences (mặc định), trả `enabled: false`, `connected: false`,
+  `statusMessage: "Đang tắt"` và vẫn exit `0` khi không có Discord Desktop.
+  **Discord RPC cần Discord Desktop đang chạy** và expose Unix socket trong
+  `$XDG_RUNTIME_DIR/discord-ipc-*` (fallback `/tmp`, `$TMPDIR`); thiếu socket
+  thì service degrade an toàn (`connected: false`), không treo.
+- Card Farmer cần `sessionid` + `steamLoginSecure` trong preferences (Cài đặt)
+  và một tài khoản Steam đang đăng nhập; thiếu cookie thì `farmer-scan` trả
+  `hasCommunityCookies: false` mà không gọi mạng, còn `farmer-start` lỗi
+  `Vui lòng cấu hình cookie sessionid và steamLoginSecure trong Cài đặt để quét huy hiệu Steam Community.`
+  và exit `1`.
+- **Cảnh báo ghi dữ liệu thật:** `unlocker-start` có thể mở khoá achievement
+  thật trên tài khoản Steam (khi có tài khoản active + queue); chỉ chạy khi có
+  sự đồng ý của chủ tài khoản. E2E offline/CI chỉ chạy các lệnh an toàn
+  (status/config/stop/scan không cookie), không chạy unlocker/farmer thật lên
+  tài khoản Steam (Ruling 18).
+- Mọi lệnh dùng chung `--data-dir <path>` (trước/sau command) và env
+  `USM_DATA_DIR`, `USM_STEAM_PATH`, `USM_VAULT_BACKEND=file` (bắt buộc cho
+  temp data dir không có keyring).
+
+### E2E offline Phase 4 (không cần QR, không ghi dữ liệu Steam)
+
+```bash
+cd rust
+export PATH="$HOME/.cargo/bin:$PATH"
+rm -rf /tmp/usm-e2e-p4
+export USM_DATA_DIR=/tmp/usm-e2e-p4 USM_VAULT_BACKEND=file
+
+# Discord RPC tắt mặc định → enabled:false, connected:false, statusMessage:"Đang tắt", exit 0
+cargo run --bin usm_cli -- discord-status
+
+# Cấu hình unlocker + kiểm tra đã lưu
+cargo run --bin usm_cli -- unlocker-config --min 10 --max 20 --queue 730 2406770
+cargo run --bin usm_cli -- unlocker-status
+
+# Chưa đăng nhập → lỗi "Vui lòng đăng nhập tài khoản Steam..." và exit 1
+cargo run --bin usm_cli -- unlocker-start
+cargo run --bin usm_cli -- unlocker-stop     # isRunning: false
+
+# Card farmer không cookie → hasCommunityCookies:false (không gọi mạng)
+cargo run --bin usm_cli -- farmer-status
+cargo run --bin usm_cli -- farmer-scan
+cargo run --bin usm_cli -- farmer-start      # lỗi cookie, exit 1
+cargo run --bin usm_cli -- farmer-stop       # isRunning: false
+
+rm -rf /tmp/usm-e2e-p4
+```
+
+Kiểm tra Discord Desktop (tuỳ chọn, chỉ để biết socket có sẵn không):
+`ls "${XDG_RUNTIME_DIR:-/tmp}"/discord-ipc-* 2>/dev/null || echo "no Discord IPC socket"`.
