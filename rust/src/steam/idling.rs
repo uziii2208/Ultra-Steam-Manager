@@ -52,7 +52,14 @@ impl IdlingController {
         self.sync_timestamps(now_ms);
     }
 
-    pub fn stop_all(&mut self) {
+    pub fn stop_manual(&mut self, now_ms: u64) {
+        self.manual.clear();
+        self.batch_rotation_index = 0;
+        self.next_rotation_at_unix_ms = 0;
+        self.sync_timestamps(now_ms);
+    }
+
+    pub fn clear_all(&mut self) {
         self.manual.clear();
         self.unlocker_overlay.clear();
         self.farmer_overlay.clear();
@@ -211,9 +218,10 @@ impl IdlingController {
 }
 
 fn clean_distinct(app_ids: &[i32], limit: usize) -> Vec<i32> {
+    let mut seen = HashSet::new();
     let mut clean = Vec::new();
     for &app_id in app_ids {
-        if app_id > 0 && !clean.contains(&app_id) {
+        if app_id > 0 && seen.insert(app_id) {
             clean.push(app_id);
             if clean.len() >= limit {
                 break;
@@ -443,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_all_clears_pool_timestamps_and_rotation() {
+    fn stop_manual_clears_only_manual_and_keeps_overlay_batch() {
         let mut ctrl = IdlingController::new();
         ctrl.set_overlay("unlocker", &[1, 2], 100);
         let apps: Vec<i32> = (1..=40).collect();
@@ -451,7 +459,32 @@ mod tests {
         ctrl.rotate_now(300);
         assert!(!ctrl.is_empty());
 
-        ctrl.stop_all();
+        ctrl.stop_manual(400);
+
+        let pool = ctrl.effective_pool();
+        assert_eq!(pool, vec![1, 2]);
+        let status = status_ctrl(&ctrl);
+        assert_eq!(status.active_app_ids, vec![1, 2]);
+        assert_eq!(status.current_batch_app_ids, vec![1, 2]);
+        assert_eq!(status.batch_index, 1);
+        assert_eq!(status.batch_count, 1);
+        assert_eq!(status.next_rotation_at_unix_ms, None);
+        assert_eq!(status.started_at_unix_ms.len(), 2);
+        assert_eq!(status.started_at_unix_ms.get(&1), Some(&100));
+        assert_eq!(status.started_at_unix_ms.get(&2), Some(&100));
+        assert_eq!(ctrl.started_at().len(), 2);
+    }
+
+    #[test]
+    fn clear_all_clears_pool_timestamps_and_rotation() {
+        let mut ctrl = IdlingController::new();
+        ctrl.set_overlay("unlocker", &[1, 2], 100);
+        let apps: Vec<i32> = (1..=40).collect();
+        ctrl.set_manual(&apps, 200);
+        ctrl.rotate_now(300);
+        assert!(!ctrl.is_empty());
+
+        ctrl.clear_all();
 
         assert!(ctrl.is_empty());
         let status = status_ctrl(&ctrl);
@@ -462,6 +495,45 @@ mod tests {
         assert_eq!(status.next_rotation_at_unix_ms, None);
         assert!(status.started_at_unix_ms.is_empty());
         assert!(ctrl.started_at().is_empty());
+    }
+
+    #[test]
+    fn rotate_now_on_single_batch_is_noop() {
+        let mut ctrl = IdlingController::new();
+        ctrl.set_manual(&[10, 20], 1_000);
+        ctrl.rotate_now(2_000);
+        let (batch, idx, total) = ctrl.current_batch();
+        assert_eq!(batch, vec![10, 20]);
+        assert_eq!(idx, 0);
+        assert_eq!(total, 1);
+        assert_eq!(status_ctrl(&ctrl).next_rotation_at_unix_ms, None);
+    }
+
+    #[test]
+    fn overlay_change_while_rotated_preserves_and_clamps_index() {
+        let mut ctrl = IdlingController::new();
+        let manual: Vec<i32> = (1..=40).collect();
+        ctrl.set_manual(&manual, 1_000);
+        let overlay: Vec<i32> = (101..=120).collect();
+        ctrl.set_overlay("unlocker", &overlay, 2_000);
+        assert_eq!(ctrl.current_batch().2, 3);
+
+        ctrl.rotate_now(3_000);
+        ctrl.rotate_now(4_000);
+        assert_eq!(ctrl.current_batch().1, 2);
+        assert_eq!(status_ctrl(&ctrl).batch_index, 3);
+
+        // Removing the overlay reduces total from 3 to 2; index 2 wraps to 0.
+        ctrl.set_overlay("unlocker", &[], 5_000);
+        let (batch, idx, total) = ctrl.current_batch();
+        assert_eq!(total, 2);
+        assert_eq!(idx, 0);
+        assert_eq!(batch, (1..=32).collect::<Vec<_>>());
+        assert_eq!(status_ctrl(&ctrl).batch_index, 1);
+
+        // Rotation index is preserved when the pool still exceeds 32.
+        ctrl.rotate_now(6_000);
+        assert_eq!(ctrl.current_batch().1, 1);
     }
 
     #[test]

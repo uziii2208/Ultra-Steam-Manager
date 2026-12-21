@@ -1834,8 +1834,13 @@ impl SteamEngine {
     }
 
     pub async fn stop_all_idling(self: &Arc<Self>) -> Result<IdlingStatus, EngineError> {
-        self.lock_idling().stop_all();
-        self.broadcast_games_played(&[], false);
+        let now_ms = now_unix_millis();
+        let batch = {
+            let mut idling = self.lock_idling();
+            idling.stop_manual(now_ms);
+            idling.current_batch().0
+        };
+        self.broadcast_games_played(&batch, false);
         Ok(self.get_idling_status())
     }
 
@@ -1914,7 +1919,7 @@ impl SteamEngine {
 
     fn clear_all_idling(self: &Arc<Self>) {
         let logged_on = self.is_cm_logged_on();
-        self.lock_idling().stop_all();
+        self.lock_idling().clear_all();
         if logged_on {
             self.broadcast_games_played(&[], false);
         }
@@ -2092,13 +2097,11 @@ impl SteamEngine {
                         .into_iter()
                         .take(MAX_STEAM_CONCURRENT_SLOTS - 1),
                 );
+                self.temp_game_session_active.store(true, Ordering::SeqCst);
                 self.broadcast_games_played(&with_target, true);
             }
         }
 
-        if temporarily_added {
-            self.temp_game_session_active.store(true, Ordering::SeqCst);
-        }
         let _guard = TempGameSessionGuard {
             engine: Arc::clone(self),
             restore: temporarily_added,
@@ -4165,7 +4168,15 @@ mod tests {
         let status = engine.set_overlay_idling_apps("unlocker", &[]).await;
         assert_eq!(status.active_app_ids, vec![10, 20]);
 
+        // stop_all_idling clears manual apps only; the farmer overlay stays.
         let status = engine.stop_all_idling().await.unwrap();
+        assert_eq!(status.active_app_ids, vec![10, 20]);
+        assert_eq!(status.current_batch_app_ids, vec![10, 20]);
+        assert_eq!(status.started_at_unix_ms.len(), 2);
+
+        // Teardown-style clear removes overlays too (via shutdown).
+        engine.shutdown().await;
+        let status = engine.get_idling_status();
         assert!(status.active_app_ids.is_empty());
         assert!(status.current_batch_app_ids.is_empty());
     }
