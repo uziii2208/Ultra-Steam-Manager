@@ -301,7 +301,6 @@ pub fn tabs(ui: &mut Ui, current: &mut usize, labels: &[&str]) -> bool {
     }
     let clamped = option_index(*current, labels.len());
     let previous = std::mem::replace(current, clamped);
-    let mut changed = false;
     ui.horizontal(|ui| {
         for (index, label) in labels.iter().enumerate() {
             let selected = index == *current;
@@ -310,14 +309,12 @@ pub fn tabs(ui: &mut Ui, current: &mut usize, labels: &[&str]) -> bool {
             } else {
                 ButtonVariant::Ghost
             };
-            if button(ui, label, variant, true).clicked() && *current != index {
+            if button(ui, label, variant, true).clicked() {
                 *current = index;
-                changed = true;
             }
         }
     });
-    let _ = previous;
-    changed || *current != previous
+    *current != previous
 }
 
 /// Render a dropdown selector. Returns `true` when the selection changed.
@@ -328,7 +325,6 @@ pub fn select_dropdown(ui: &mut Ui, id: &str, current: &mut usize, options: &[&s
     }
     let clamped = option_index(*current, options.len());
     let previous = std::mem::replace(current, clamped);
-    let mut changed = false;
     ui.push_id(id, |ui| {
         let selected_text = options.get(*current).copied().unwrap_or_default();
         egui::ComboBox::from_id_salt(id)
@@ -336,14 +332,13 @@ pub fn select_dropdown(ui: &mut Ui, id: &str, current: &mut usize, options: &[&s
             .show_ui(ui, |ui| {
                 for (index, option) in options.iter().enumerate() {
                     let selected = index == *current;
-                    if ui.selectable_label(selected, *option).clicked() && *current != index {
+                    if ui.selectable_label(selected, *option).clicked() {
                         *current = index;
-                        changed = true;
                     }
                 }
             });
     });
-    changed || *current != previous
+    *current != previous
 }
 
 /// Render a numeric stepper with `-` and `+` buttons.
@@ -357,12 +352,13 @@ pub fn number_stepper(
     max: i32,
     step: i32,
 ) -> bool {
-    let step = step.abs();
+    let step = step.saturating_abs();
+    let neg_step = step.saturating_neg();
     let mut changed = false;
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
             if button(ui, "-", ButtonVariant::Secondary, *value > min).clicked() {
-                let next = stepper_value(*value, -step, min, max);
+                let next = stepper_value(*value, neg_step, min, max);
                 if next != *value {
                     *value = next;
                     changed = true;
@@ -431,13 +427,12 @@ pub fn progress_ring(ui: &mut Ui, fraction: f32, size: f32, label: &str) {
 
 /// Render a single-line search text field.
 pub fn search_input(ui: &mut Ui, id: &str, query: &mut String, placeholder: &str) -> Response {
-    let response = ui.add(
+    ui.add(
         egui::TextEdit::singleline(query)
             .id_salt(id)
             .hint_text(placeholder.to_string())
             .desired_width(ui.available_width().max(160.0)),
-    );
-    response
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -737,7 +732,7 @@ mod tests {
     use super::*;
     use crate::app::{CoreConfig, CoreHandle};
     use crate::ui::images::{ArtKind, ImageKey, ImageSource};
-    use eframe::egui::{Context, Pos2, RawInput, Rect};
+    use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
     use std::sync::Arc;
 
     fn raw_input() -> RawInput {
@@ -754,6 +749,114 @@ mod tests {
             });
         });
         output.drop_without_applying_deltas();
+    }
+
+    fn input_with(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            ..RawInput::default()
+        }
+    }
+
+    fn run_input(
+        ctx: &Context,
+        events: Vec<Event>,
+        mut f: impl FnMut(&mut Ui),
+    ) -> egui::FullOutput {
+        ctx.run_ui(input_with(events), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                f(ui);
+            });
+        })
+    }
+
+    fn run_events(ctx: &Context, events: Vec<Event>, f: impl FnMut(&mut Ui)) {
+        let output = run_input(ctx, events, f);
+        output.drop_without_applying_deltas();
+    }
+
+    fn text_rect_in_shape(shape: &egui::Shape, target: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == target => {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|child| text_rect_in_shape(child, target)),
+            _ => None,
+        }
+    }
+
+    fn text_rect(output: &egui::FullOutput, target: &str) -> Option<Rect> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| text_rect_in_shape(&clipped.shape, target))
+    }
+
+    fn find_text_rect(
+        ctx: &Context,
+        target: &str,
+        mut render: impl FnMut(&mut Ui),
+    ) -> Option<Rect> {
+        // First frame sizes the modal area; inspect the second frame.
+        run_frame(ctx, &mut render);
+        let output = run_input(ctx, Vec::new(), &mut render);
+        let found = text_rect(&output, target);
+        output.drop_without_applying_deltas();
+        found
+    }
+
+    fn switch_rect_in_shape(shape: &egui::Shape) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Rect(rect_shape)
+                if (rect_shape.rect.width() - 40.0).abs() < 0.5
+                    && (rect_shape.rect.height() - 22.0).abs() < 0.5 =>
+            {
+                Some(rect_shape.rect.center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(switch_rect_in_shape),
+            _ => None,
+        }
+    }
+
+    fn find_toggle_switch_center(mut render: impl FnMut(&mut Ui)) -> Pos2 {
+        let ctx = Context::default();
+        let output = run_input(&ctx, Vec::new(), &mut render);
+        let center = output
+            .shapes
+            .iter()
+            .find_map(|clipped| switch_rect_in_shape(&clipped.shape));
+        output.drop_without_applying_deltas();
+        center.expect("toggle switch track rect not found")
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Simulate a full pointer click (hover, press, release) across three
+    /// frames, rendering `render` each frame.
+    fn click_at(ctx: &Context, pos: Pos2, mut render: impl FnMut(&mut Ui)) {
+        run_events(ctx, vec![Event::PointerMoved(pos)], &mut render);
+        run_events(ctx, vec![pointer_button(pos, true)], &mut render);
+        run_events(ctx, vec![pointer_button(pos, false)], &mut render);
+    }
+
+    fn escape_event() -> Event {
+        Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
     }
 
     fn spawn_core() -> (tempfile::TempDir, CoreHandle) {
@@ -1092,5 +1195,280 @@ mod tests {
         let mut core = core;
         core.shutdown(Duration::from_secs(2));
         drop(dir);
+    }
+
+    #[test]
+    fn number_stepper_i32_min_step_does_not_panic_and_clamps() {
+        let ctx = Context::default();
+        let mut value = 3i32;
+        let mut changed = false;
+        let output = run_input(&ctx, Vec::new(), |ui| {
+            changed = number_stepper(ui, "min-step", &mut value, 0, 10, i32::MIN);
+        });
+        let plus = text_rect(&output, "+").expect("plus button text");
+        output.drop_without_applying_deltas();
+        assert!(!changed);
+        assert_eq!(value, 3);
+
+        let mut render_on = |ui: &mut Ui| {
+            changed = number_stepper(ui, "min-step", &mut value, 0, 10, i32::MIN);
+        };
+        click_at(&ctx, plus.center(), &mut render_on);
+        assert!(changed);
+        assert_eq!(value, 10);
+    }
+
+    #[test]
+    fn modal_esc_close_button_backdrop_and_inner_clicks() {
+        let ctx = Context::default();
+        let mut closed = 0usize;
+        let mut inner_clicks: usize;
+
+        // Escape closes the modal once (a warm-up frame registers the modal
+        // layer as top-most, matching real multi-frame usage).
+        run_frame(&ctx, |_ui| {
+            modal(
+                &ctx,
+                "modal-esc",
+                "Esc modal",
+                || closed += 1,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+        assert_eq!(closed, 0);
+        run_events(&ctx, vec![escape_event()], |_ui| {
+            modal(
+                &ctx,
+                "modal-esc",
+                "Esc modal",
+                || closed += 1,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+        assert_eq!(closed, 1);
+
+        // Clicking an inner button activates it and does not close the modal.
+        closed = 0;
+        inner_clicks = 0;
+        let inner_rect = find_text_rect(&ctx, "Inner", |_ui| {
+            modal(
+                &ctx,
+                "modal-inner",
+                "Inner modal",
+                || closed += 1,
+                |ui| {
+                    if button(ui, "Inner", ButtonVariant::Primary, true).clicked() {
+                        inner_clicks += 1;
+                    }
+                    ui.label("Body");
+                },
+            );
+        })
+        .expect("inner button text");
+        click_at(&ctx, inner_rect.center(), |_ui| {
+            modal(
+                &ctx,
+                "modal-inner",
+                "Inner modal",
+                || closed += 1,
+                |ui| {
+                    if button(ui, "Inner", ButtonVariant::Primary, true).clicked() {
+                        inner_clicks += 1;
+                    }
+                    ui.label("Body");
+                },
+            );
+        });
+        assert_eq!(inner_clicks, 1);
+        assert_eq!(closed, 0);
+
+        // The close X closes the modal.
+        let close_rect = find_text_rect(&ctx, "×", |_ui| {
+            modal(
+                &ctx,
+                "modal-x",
+                "X modal",
+                || closed += 1,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        })
+        .expect("close button text");
+        click_at(&ctx, close_rect.center(), |_ui| {
+            modal(
+                &ctx,
+                "modal-x",
+                "X modal",
+                || closed += 1,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+        assert_eq!(closed, 1);
+
+        // Clicking the backdrop outside the card closes the modal.
+        closed = 0;
+        run_frame(&ctx, |_ui| {
+            modal(
+                &ctx,
+                "modal-backdrop",
+                "Backdrop modal",
+                || closed += 1,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+        assert_eq!(closed, 0);
+        click_at(&ctx, Pos2::new(5.0, 5.0), |_ui| {
+            modal(
+                &ctx,
+                "modal-backdrop",
+                "Backdrop modal",
+                || closed += 1,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+        assert_eq!(closed, 1);
+    }
+
+    #[test]
+    fn confirm_modal_proceed_cancel_esc_and_backdrop() {
+        let ctx = Context::default();
+        let mut outcome: Option<bool> = None;
+
+        // Proceed button -> Some(true).
+        let mut render_proceed = |_ui: &mut Ui| {
+            let next = confirm_modal(
+                &ctx,
+                "confirm-proceed",
+                "Confirm?",
+                |ui| {
+                    ui.label("Sure?");
+                },
+                "Proceed",
+                "Cancel",
+            );
+            if next.is_some() {
+                outcome = next;
+            }
+        };
+        let proceed_rect =
+            find_text_rect(&ctx, "Proceed", &mut render_proceed).expect("proceed text");
+        click_at(&ctx, proceed_rect.center(), &mut render_proceed);
+        assert_eq!(outcome, Some(true));
+
+        // Cancel button -> Some(false).
+        outcome = None;
+        let mut render_cancel = |_ui: &mut Ui| {
+            let next = confirm_modal(
+                &ctx,
+                "confirm-cancel",
+                "Confirm?",
+                |ui| {
+                    ui.label("Sure?");
+                },
+                "Proceed",
+                "Cancel",
+            );
+            if next.is_some() {
+                outcome = next;
+            }
+        };
+        let cancel_rect = find_text_rect(&ctx, "Cancel", &mut render_cancel).expect("cancel text");
+        click_at(&ctx, cancel_rect.center(), &mut render_cancel);
+        assert_eq!(outcome, Some(false));
+
+        // Escape -> Some(false). Warm up the modal layer first.
+        outcome = None;
+        run_frame(&ctx, |_ui| {
+            let next = confirm_modal(
+                &ctx,
+                "confirm-esc",
+                "Confirm?",
+                |ui| {
+                    ui.label("Sure?");
+                },
+                "Proceed",
+                "Cancel",
+            );
+            if next.is_some() {
+                outcome = next;
+            }
+        });
+        assert_eq!(outcome, None);
+        run_events(&ctx, vec![escape_event()], |_ui| {
+            let next = confirm_modal(
+                &ctx,
+                "confirm-esc",
+                "Confirm?",
+                |ui| {
+                    ui.label("Sure?");
+                },
+                "Proceed",
+                "Cancel",
+            );
+            if next.is_some() {
+                outcome = next;
+            }
+        });
+        assert_eq!(outcome, Some(false));
+
+        // Backdrop click -> Some(false).
+        outcome = None;
+        run_frame(&ctx, |_ui| {
+            let next = confirm_modal(
+                &ctx,
+                "confirm-backdrop",
+                "Confirm?",
+                |ui| {
+                    ui.label("Sure?");
+                },
+                "Proceed",
+                "Cancel",
+            );
+            if next.is_some() {
+                outcome = next;
+            }
+        });
+        assert_eq!(outcome, None);
+        click_at(&ctx, Pos2::new(5.0, 5.0), |_ui| {
+            let next = confirm_modal(
+                &ctx,
+                "confirm-backdrop",
+                "Confirm?",
+                |ui| {
+                    ui.label("Sure?");
+                },
+                "Proceed",
+                "Cancel",
+            );
+            if next.is_some() {
+                outcome = next;
+            }
+        });
+        assert_eq!(outcome, Some(false));
+    }
+
+    #[test]
+    fn toggle_switch_click_returns_changed_true() {
+        let ctx = Context::default();
+        let mut changed = false;
+        let center = find_toggle_switch_center(|ui| {
+            changed = toggle_switch(ui, false, "Switch", None);
+        });
+        let mut render = |ui: &mut Ui| {
+            changed = toggle_switch(ui, false, "Switch", None);
+        };
+        click_at(&ctx, center, &mut render);
+        assert!(changed);
     }
 }

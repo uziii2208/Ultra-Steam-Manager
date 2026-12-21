@@ -101,6 +101,11 @@ impl TextureCache {
     }
 
     /// Entry for `key` without touching the LRU order.
+    ///
+    /// **Note:** an unknown key returns [`ImageState::Loading`], because
+    /// `ImageState` has no `Empty` variant. Use [`Self::contains`] (or
+    /// [`Self::ready_size`] / [`Self::failed_error`]) when the caller must
+    /// distinguish "not cached yet" from "request in flight".
     pub fn state(&self, key: &ImageKey) -> ImageState {
         self.entries
             .get(key)
@@ -555,5 +560,73 @@ mod tests {
         assert!(cache.contains(&key("k23")));
         assert!(cache.contains(&key("k24")));
         assert!(!cache.contains(&key("k0")));
+    }
+
+    #[test]
+    fn repeated_requests_while_loading_or_failed_do_not_enqueue_extra_loads() {
+        use crate::app::Event;
+        use std::time::Instant;
+
+        let (dir, core) = spawn_core();
+        let ctx = Context::default();
+        let mut cache = TextureCache::new(MAX_TEXTURES);
+        let k = key("no-duplicate-requests");
+        let source = ImageSource::Url("file:///not-allowed".to_string());
+
+        // Three calls while Loading must produce exactly one LoadImage command
+        // (each command results in one ImageLoaded event from Core).
+        for _ in 0..3 {
+            let state = cache.get_or_request(&ctx, k.clone(), source.clone(), (64, 64), &core);
+            assert!(matches!(state, ImageState::Loading));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut loaded_events = 0usize;
+        loop {
+            for event in core.drain_events() {
+                if matches!(
+                    event,
+                    Event::ImageLoaded { key, result: Err(_) } if key == k
+                ) {
+                    loaded_events += 1;
+                }
+            }
+            if loaded_events > 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        for event in core.drain_events() {
+            if matches!(
+                event,
+                Event::ImageLoaded { key, result: Err(_) } if key == k
+            ) {
+                loaded_events += 1;
+            }
+        }
+        assert_eq!(loaded_events, 1, "duplicate LoadImage commands were sent");
+
+        // After a failed ingest, repeated calls return Failed without sending
+        // any new LoadImage command.
+        run_frame(&ctx, |_| {
+            cache.ingest(&ctx, k.clone(), Err("boom".to_string()));
+        });
+        for _ in 0..4 {
+            let state = cache.get_or_request(&ctx, k.clone(), source.clone(), (64, 64), &core);
+            assert!(matches!(state, ImageState::Failed));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let extra_events: Vec<Event> = core.drain_events();
+        assert!(
+            !extra_events.iter().any(|event| matches!(
+                event,
+                Event::ImageLoaded { key, .. } if *key == k
+            )),
+            "unexpected ImageLoaded after Failed"
+        );
+        assert_eq!(cache.len(), 1);
+
+        shutdown_core(core);
+        drop(dir);
     }
 }
