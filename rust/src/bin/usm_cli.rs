@@ -558,10 +558,7 @@ async fn run_with_engine(
         }
         CliCommand::Persona { state, custom } => {
             let state = validate_persona_state(&state)?;
-            engine
-                .initialize_and_auto_resume()
-                .await
-                .map_err(|err| err.to_string())?;
+            auto_resume(engine).await?;
             let account = engine
                 .update_presence(&state, custom.as_deref())
                 .map_err(|err| err.to_string())?;

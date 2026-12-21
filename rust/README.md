@@ -226,9 +226,10 @@ cargo run --bin usm_cli -- art 730 header
 # 8. Claim — chỉ chạy khi có sự đồng ý hoặc với app đã sở hữu
 # cargo run --bin usm_cli -- claim 1794830
 
-# 9. Kiểm tra vault rồi dọn thư mục tạm
+# 9. Kiểm tra vault, token mã hoá enc:v1 rồi dọn thư mục tạm
 stat -c '%a %n' /tmp/usm-e2e-p3/secrets.key   # phải là 600
-grep -o '"refreshToken": *"[^"]*"' /tmp/usm-e2e-p3/sessions.json  # phải bắt đầu enc:v1
+grep -o '"encryptedRefreshTokenBase64": *"[^"]*"' /tmp/usm-e2e-p3/sessions.json
+# mọi giá trị ở trên phải có dạng "enc:v1:..." (không có refresh token plaintext)
 rm -rf /tmp/usm-e2e-p3
 ```
 
