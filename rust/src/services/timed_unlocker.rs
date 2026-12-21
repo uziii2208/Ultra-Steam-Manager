@@ -5,9 +5,11 @@
 //! unlockable achievement, wait a random delay (cancellable), unlock one
 //! achievement, and record it in the recent-unlocks list.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -62,6 +64,12 @@ pub struct TimedUnlocker {
     state: Mutex<TimedUnlockerState>,
     cts: Mutex<Option<CancellationToken>>,
     task: Mutex<Option<AbortOnDrop>>,
+    /// Incremented whenever a new run is installed. `stop()` only performs
+    /// its post-await cleanup when this still matches the run it stopped.
+    generation: AtomicU64,
+    /// Serializes overlay writes/clears between the loop and stop cleanup so
+    /// an older stop cannot clear a newer run's overlay.
+    overlay_gate: AsyncMutex<()>,
     engine: Arc<SteamEngine>,
     storage: Arc<Storage>,
 }
@@ -82,6 +90,8 @@ impl TimedUnlocker {
             state: Mutex::new(state),
             cts: Mutex::new(None),
             task: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            overlay_gate: AsyncMutex::new(()),
             engine,
             storage,
         })
@@ -152,6 +162,10 @@ impl TimedUnlocker {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| EngineError::Local(START_RUNTIME_ERROR_MESSAGE.to_string()))?;
 
+        // Publish a new generation before installing the run so an older
+        // stop() awaiting task teardown knows it must not clean up this run.
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Cancel any previous token and abort the previous task before
         // starting a new loop.
         let previous_ct = self.lock_cts().take();
@@ -172,7 +186,7 @@ impl TimedUnlocker {
         let this = Arc::clone(self);
         let loop_ct = ct.clone();
         let abort = AbortOnDrop::new(handle.spawn(async move {
-            this.run_loop(loop_ct).await;
+            this.run_loop_for_generation(loop_ct, generation).await;
         }));
         {
             *self.lock_task() = Some(abort);
@@ -183,11 +197,16 @@ impl TimedUnlocker {
     /// Stop the loop, cancel the pending sleep/task, clear transient state and
     /// clear the `unlocker` overlay idling source.
     pub async fn stop(&self) -> TimedUnlockerState {
-        let (ct, task) = {
+        let (stopped_generation, ct, task) = {
             let mut state = self.lock_state();
+            let stopped_generation = self.generation.load(Ordering::SeqCst);
             state.is_running = false;
             clear_transient_state(&mut state);
-            (self.lock_cts().take(), self.lock_task().take())
+            (
+                stopped_generation,
+                self.lock_cts().take(),
+                self.lock_task().take(),
+            )
         };
         if let Some(ct) = ct {
             ct.cancel();
@@ -195,17 +214,30 @@ impl TimedUnlocker {
         if let Some(mut task) = task {
             task.abort_and_wait().await;
         }
-        self.engine
-            .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
-            .await;
+
         // A loop that passed its cancellation check just before stop() could
-        // have written transient fields while the task was being aborted;
-        // clear them again after the task is fully joined.
-        {
+        // have written transient fields while the task was being aborted, and
+        // a new start() could have installed a newer run during the await.
+        // Only clear state and overlay when this stop still owns the latest
+        // generation, and serialize the overlay clear with loop overlay
+        // writes so a newer run's overlay is never wiped.
+        let _overlay_gate = self.overlay_gate.lock().await;
+        let should_clear = {
             let mut state = self.lock_state();
-            state.is_running = false;
-            clear_transient_state(&mut state);
+            if self.is_current_generation(stopped_generation) {
+                state.is_running = false;
+                clear_transient_state(&mut state);
+                true
+            } else {
+                false
+            }
+        };
+        if should_clear {
+            self.engine
+                .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                .await;
         }
+        drop(_overlay_gate);
         self.get_state()
     }
 
@@ -218,13 +250,21 @@ impl TimedUnlocker {
     /// engine error occurs. The overlay idling source is always cleared on
     /// exit.
     pub async fn run_loop(self: Arc<Self>, ct: CancellationToken) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.run_loop_for_generation(ct, generation).await;
+    }
+
+    async fn run_loop_for_generation(self: Arc<Self>, ct: CancellationToken, generation: u64) {
         loop {
-            if ct.is_cancelled() {
+            if ct.is_cancelled() || !self.is_current_generation(generation) {
                 break;
             }
 
             let (head_game, skip_hidden, idle_while, min_sec, max_sec) = {
                 let state = self.lock_state();
+                if ct.is_cancelled() || !self.is_current_generation(generation) {
+                    break;
+                }
                 let Some(head) = state.queue.first().cloned() else {
                     break;
                 };
@@ -241,7 +281,7 @@ impl TimedUnlocker {
                 Ok(sam) => sam,
                 Err(_) => break,
             };
-            if ct.is_cancelled() {
+            if ct.is_cancelled() || !self.is_current_generation(generation) {
                 break;
             }
 
@@ -250,6 +290,9 @@ impl TimedUnlocker {
                 // Finished game: drop it from the queue and persist.
                 {
                     let mut state = self.lock_state();
+                    if ct.is_cancelled() || !self.is_current_generation(generation) {
+                        break;
+                    }
                     state
                         .queue
                         .retain(|queued| queued.app_id != head_game.app_id);
@@ -264,9 +307,7 @@ impl TimedUnlocker {
                 }
                 // Do not keep advertising an exhausted game while the next
                 // queue entry is fetched.
-                self.engine
-                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
-                    .await;
+                self.clear_overlay_if_current(generation).await;
                 continue;
             }
 
@@ -278,9 +319,9 @@ impl TimedUnlocker {
             } else {
                 Vec::new()
             };
-            self.engine
-                .set_overlay_idling_apps(OVERLAY_SOURCE, &overlay)
-                .await;
+            if !self.set_overlay_if_current(generation, &overlay).await {
+                break;
+            }
 
             let game_name = if sam.game_name.trim().is_empty() {
                 head_game.name.clone()
@@ -289,6 +330,9 @@ impl TimedUnlocker {
             };
             {
                 let mut state = self.lock_state();
+                if ct.is_cancelled() || !self.is_current_generation(generation) {
+                    break;
+                }
                 state.current_app_id = Some(head_game.app_id);
                 state.current_app_name = Some(game_name.clone());
                 state.next_achievement_name = Some(next_achievement.name.clone());
@@ -296,7 +340,10 @@ impl TimedUnlocker {
                 state.remaining_count = candidates.len() as i32;
             }
 
-            if !cancellable_sleep(Duration::from_secs(u64::from(delay_sec)), &ct).await {
+            if !cancellable_sleep(Duration::from_secs(u64::from(delay_sec)), &ct).await
+                || ct.is_cancelled()
+                || !self.is_current_generation(generation)
+            {
                 break;
             }
 
@@ -312,10 +359,16 @@ impl TimedUnlocker {
             {
                 break;
             }
+            if !self.is_current_generation(generation) {
+                break;
+            }
 
             let unlocked_at_ms = now_unix_millis();
             {
                 let mut state = self.lock_state();
+                if !self.is_current_generation(generation) {
+                    break;
+                }
                 record_unlock(
                     &mut state,
                     head_game.app_id,
@@ -328,13 +381,38 @@ impl TimedUnlocker {
         }
 
         // Finally-style cleanup on every exit path, including cancellation.
-        self.engine
-            .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
-            .await;
+        // A superseded run must not clear a newer run's overlay or state.
+        self.clear_overlay_if_current(generation).await;
         if !ct.is_cancelled() {
             let mut state = self.lock_state();
-            state.is_running = false;
-            clear_transient_state(&mut state);
+            if self.is_current_generation(generation) {
+                state.is_running = false;
+                clear_transient_state(&mut state);
+            }
+        }
+    }
+
+    fn is_current_generation(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    async fn set_overlay_if_current(&self, generation: u64, app_ids: &[i32]) -> bool {
+        let _gate = self.overlay_gate.lock().await;
+        if !self.is_current_generation(generation) {
+            return false;
+        }
+        self.engine
+            .set_overlay_idling_apps(OVERLAY_SOURCE, app_ids)
+            .await;
+        true
+    }
+
+    async fn clear_overlay_if_current(&self, generation: u64) {
+        let _gate = self.overlay_gate.lock().await;
+        if self.is_current_generation(generation) {
+            self.engine
+                .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                .await;
         }
     }
 
@@ -560,6 +638,32 @@ mod tests {
         });
         ready_rx.await.unwrap();
         (AbortOnDrop::new(handle), dropped)
+    }
+
+    /// Guard dropped when the stopped run's task is aborted; installs a fresh
+    /// generation/run state during stop()'s await to simulate a new start().
+    struct StartNewRunOnDrop {
+        service: Arc<TimedUnlocker>,
+        fired: Arc<AtomicBool>,
+        new_task: Option<AbortOnDrop>,
+    }
+
+    impl Drop for StartNewRunOnDrop {
+        fn drop(&mut self) {
+            let mut state = self.service.lock_state();
+            let _ = self.service.generation.fetch_add(1, Ordering::SeqCst);
+            *self.service.lock_cts() = Some(CancellationToken::new());
+            if let Some(task) = self.new_task.take() {
+                *self.service.lock_task() = Some(task);
+            }
+            state.is_running = true;
+            state.started_at_ms = 4242;
+            state.current_app_id = Some(888);
+            state.current_app_name = Some("New Run Game".into());
+            state.next_achievement_name = Some("New Run Achievement".into());
+            state.next_unlock_at_ms = Some(4321);
+            self.fired.store(true, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -1164,6 +1268,108 @@ mod tests {
         assert!(state.next_unlock_at_ms.is_none());
         assert!(service.lock_task().is_none());
         assert!(engine.get_idling_status().active_app_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_increments_generation_and_installs_new_run() {
+        let (_dir, _storage, _engine, service) = test_service();
+        service
+            .update_config(
+                vec![QueuedGameRef {
+                    app_id: 730,
+                    name: "Counter-Strike 2".into(),
+                }],
+                10,
+                20,
+                true,
+                false,
+            )
+            .unwrap();
+        let generation_before = service.generation.load(Ordering::SeqCst);
+
+        let state = service.start_with_active(true).unwrap();
+        assert!(state.is_running);
+        assert_eq!(
+            service.generation.load(Ordering::SeqCst),
+            generation_before + 1
+        );
+        assert!(service.lock_cts().is_some());
+        assert!(service.lock_task().is_some());
+
+        let stopped = service.stop().await;
+        assert!(!stopped.is_running);
+        assert!(service.lock_cts().is_none());
+        assert!(service.lock_task().is_none());
+        assert_eq!(
+            service.generation.load(Ordering::SeqCst),
+            generation_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_does_not_clobber_run_started_during_await() {
+        let (_dir, _storage, engine, service) = test_service();
+        engine.set_overlay_idling_apps("unlocker", &[777]).await;
+        let old_ct = CancellationToken::new();
+        {
+            let mut state = service.lock_state();
+            state.is_running = true;
+            state.current_app_id = Some(730);
+            state.current_app_name = Some("Old Game".into());
+            state.next_achievement_name = Some("Old Achievement".into());
+            state.next_unlock_at_ms = Some(111);
+            state.queue = vec![QueuedGameRef {
+                app_id: 730,
+                name: "Counter-Strike 2".into(),
+            }];
+        }
+        {
+            *service.lock_cts() = Some(old_ct.clone());
+        }
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let new_task = AbortOnDrop::new(tokio::spawn(std::future::pending::<()>()));
+        let owner = Arc::clone(&service);
+        let fired_flag = Arc::clone(&fired);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _guard = StartNewRunOnDrop {
+                service: owner,
+                fired: fired_flag,
+                new_task: Some(new_task),
+            };
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        {
+            *service.lock_task() = Some(AbortOnDrop::new(handle));
+        }
+        let old_generation = service.generation.load(Ordering::SeqCst);
+
+        let state = service.stop().await;
+
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(old_ct.is_cancelled());
+        assert_eq!(
+            service.generation.load(Ordering::SeqCst),
+            old_generation + 1
+        );
+        assert!(state.is_running);
+        assert_eq!(state.started_at_ms, 4242);
+        assert_eq!(state.current_app_id, Some(888));
+        assert_eq!(state.current_app_name.as_deref(), Some("New Run Game"));
+        assert_eq!(
+            state.next_achievement_name.as_deref(),
+            Some("New Run Achievement")
+        );
+        assert_eq!(state.next_unlock_at_ms, Some(4321));
+        assert!(service.lock_cts().is_some());
+        assert!(!service.lock_cts().as_ref().unwrap().is_cancelled());
+        assert!(service.lock_task().is_some());
+        assert_eq!(engine.get_idling_status().active_app_ids, vec![777]);
+
+        let _ = service.lock_task().take();
     }
 
     #[tokio::test]
