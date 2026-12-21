@@ -423,6 +423,18 @@ impl Core {
         });
     }
 
+    /// Clear the edge-triggered `last_error` signal before a new auth attempt
+    /// so repeated identical errors still produce a `None -> Some(msg)` edge.
+    fn clear_last_error(&self) {
+        if self.snapshot().last_error.is_none() {
+            return;
+        }
+        self.update_state(|state| {
+            state.last_error = None;
+        });
+        self.emit(Event::StateChanged);
+    }
+
     fn language(&self) -> String {
         self.snapshot().preferences.language.clone()
     }
@@ -758,6 +770,7 @@ impl Core {
     }
 
     fn handle_begin_qr_login(self: &Arc<Self>) {
+        self.clear_last_error();
         // Starting a QR flow supersedes any credentials/guard prompt and any
         // previously displayed QR session (even if the caller did not send
         // CancelQrLogin first).
@@ -974,6 +987,7 @@ impl Core {
     }
 
     fn handle_login_credentials(self: &Arc<Self>, username: String, password: String) {
+        self.clear_last_error();
         self.invalidate_qr_login();
         let generation = self.guard_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.clear_guard_state();
@@ -991,6 +1005,7 @@ impl Core {
     }
 
     fn handle_submit_guard_code(self: &Arc<Self>, pending_id: String, code: Option<String>) {
+        self.clear_last_error();
         let generation = self.guard_generation.load(Ordering::SeqCst);
         let core = Arc::clone(self);
         tokio::spawn(async move {
@@ -1130,6 +1145,7 @@ impl Core {
     }
 
     fn handle_select_local_account(self: &Arc<Self>, steam_id: String) {
+        self.clear_last_error();
         self.prepare_for_account_change();
         let core = Arc::clone(self);
         tokio::spawn(async move {
@@ -1143,6 +1159,7 @@ impl Core {
     }
 
     fn handle_switch_account(self: &Arc<Self>, key: String) {
+        self.clear_last_error();
         self.prepare_for_account_change();
         let core = Arc::clone(self);
         tokio::spawn(async move {
@@ -1156,6 +1173,7 @@ impl Core {
     }
 
     fn handle_logout(self: &Arc<Self>, key: Option<String>) {
+        self.clear_last_error();
         self.prepare_for_account_change();
         let core = Arc::clone(self);
         tokio::spawn(async move {
@@ -1190,6 +1208,7 @@ impl Core {
     }
 
     fn handle_remove_saved_account(self: &Arc<Self>, key: String) {
+        self.clear_last_error();
         let current = self.snapshot();
         let is_active = current
             .active_account
@@ -2244,6 +2263,64 @@ mod tests {
         assert_eq!(snapshot.last_error.as_deref(), Some(message.as_str()));
         assert!(snapshot.guard_prompt.is_none());
         assert!(snapshot.guard_pending_id.is_none());
+
+        quit_and_join(&mut core);
+    }
+
+    #[test]
+    fn repeated_identical_login_errors_emit_a_fresh_state_edge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = spawn_ready_core(&dir);
+
+        core.send(Command::LoginCredentials {
+            username: String::new(),
+            password: String::new(),
+        });
+        let first_events = wait_events(&core, Duration::from_secs(1), |event| {
+            matches!(event, Event::LoginResult(LoginResponse::Error { .. }))
+        });
+        let first_message = first_events
+            .iter()
+            .find_map(|event| match event {
+                Event::LoginResult(LoginResponse::Error { message }) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("first error login result");
+        assert_eq!(
+            core.snapshot().last_error.as_deref(),
+            Some(first_message.as_str())
+        );
+        // Drop any trailing events so the next assertion only sees the second
+        // attempt's emissions.
+        let _ = core.drain_events();
+
+        core.send(Command::LoginCredentials {
+            username: String::new(),
+            password: String::new(),
+        });
+        let second_events = wait_events(&core, Duration::from_secs(1), |event| {
+            matches!(event, Event::LoginResult(LoginResponse::Error { .. }))
+        });
+        let second_message = second_events
+            .iter()
+            .find_map(|event| match event {
+                Event::LoginResult(LoginResponse::Error { message }) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("second error login result");
+        assert_eq!(second_message, first_message);
+        let state_changed = second_events
+            .iter()
+            .filter(|event| matches!(event, Event::StateChanged))
+            .count();
+        assert!(
+            state_changed >= 2,
+            "expected clear_last_error + error StateChanged edges, got {second_events:?}"
+        );
+        assert_eq!(
+            core.snapshot().last_error.as_deref(),
+            Some(second_message.as_str())
+        );
 
         quit_and_join(&mut core);
     }
