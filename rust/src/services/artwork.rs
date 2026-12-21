@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ const STORE_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_TTL_SEC: i64 = 6 * 3600;
 const LOCAL_PATHS_TTL: Duration = Duration::from_secs(300);
 const STORE_BROWSE_CHUNK_SIZE: usize = 85;
+const MAX_CONCURRENCY: usize = 8;
 const MAX_TEST_GAMES_TO_SEARCH: usize = 12;
 const TEST_SERVER_SUFFIX_PATTERN: &str = r"(?i)(\s*[-–:]\s*(Public Test|Test Server|Experimental Server|Beta Test|Playtest|PTS|Staging|Technical Test|Test))+$";
 
@@ -54,6 +56,14 @@ pub struct ArtworkResolver {
     cache_file: PathBuf,
     cache: Mutex<HashMap<i32, CachedArtworkEntry>>,
     local_paths: Mutex<HashMap<i32, (LocalArtworkPaths, Instant)>>,
+    save_lock: Mutex<()>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProbeOutcome {
+    cover_url: Option<String>,
+    header_url: Option<String>,
+    hero_url: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -115,7 +125,7 @@ pub fn strip_test_server_suffix(name: &str) -> Option<String> {
         REGEX.get_or_init(|| regex::Regex::new(TEST_SERVER_SUFFIX_PATTERN).expect("valid regex"));
     let stripped = regex.replace(name, "");
     let trimmed = stripped.trim();
-    if trimmed.is_empty() || trimmed == name {
+    if trimmed.is_empty() || trimmed == name.trim() {
         None
     } else {
         Some(trimmed.to_string())
@@ -401,6 +411,99 @@ fn copy_artwork(target: &mut CachedArtworkEntry, source: &CachedArtworkEntry) {
     }
 }
 
+async fn fetch_store_browse_chunk_data(
+    http: &HttpClient,
+    app_ids: &[i32],
+) -> Vec<(i32, CachedArtworkEntry)> {
+    if app_ids.is_empty() {
+        return Vec::new();
+    }
+    let input_json = serde_json::json!({
+        "ids": app_ids
+            .iter()
+            .map(|app_id| serde_json::json!({"appid": app_id}))
+            .collect::<Vec<_>>(),
+        "context": {"country_code": "US", "language": "english"},
+        "data_request": {"include_assets": true}
+    })
+    .to_string();
+    let Ok(mut url) = reqwest::Url::parse(STORE_BROWSE_URL) else {
+        return Vec::new();
+    };
+    url.query_pairs_mut().append_pair("input_json", &input_json);
+    let Ok(json) = http.get_json(url.as_str(), STORE_BROWSE_TIMEOUT).await else {
+        return Vec::new();
+    };
+    parse_store_browse_items(&json)
+}
+
+async fn probe_fallback_data(
+    http: &HttpClient,
+    app_id: i32,
+    snapshot: &CachedArtworkEntry,
+) -> ProbeOutcome {
+    if app_id <= 0 || (has_text(&snapshot.cover_url) && has_text(&snapshot.header_url)) {
+        return ProbeOutcome {
+            cover_url: cleaned(&snapshot.cover_url),
+            header_url: cleaned(&snapshot.header_url),
+            hero_url: cleaned(&snapshot.hero_url),
+        };
+    }
+
+    let cover_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/library_600x900.jpg");
+    let header_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/header.jpg");
+    let main_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/capsule_616x353.jpg");
+    let hero_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/library_hero.jpg");
+
+    let (cover_ok, header_ok) = tokio::join!(
+        http.head_ok(&cover_url, PROBE_TIMEOUT),
+        http.head_ok(&header_url, PROBE_TIMEOUT),
+    );
+    let main_ok = if !header_ok {
+        http.head_ok(&main_url, PROBE_TIMEOUT).await
+    } else {
+        false
+    };
+
+    let mut cover = cleaned(&snapshot.cover_url);
+    let mut header = cleaned(&snapshot.header_url);
+    let mut hero = cleaned(&snapshot.hero_url);
+
+    if cover_ok && cover.is_none() {
+        cover = Some(cover_url);
+    }
+    if header_ok {
+        if header.is_none() {
+            header = Some(header_url.clone());
+        }
+        if cover.is_none() {
+            cover = Some(header_url);
+        }
+    } else if main_ok {
+        if header.is_none() {
+            header = Some(main_url.clone());
+        }
+        if cover.is_none() {
+            cover = Some(main_url);
+        }
+    }
+
+    if hero.is_none() && (cover.is_some() || header.is_some()) {
+        let hero_ok = http.head_ok(&hero_url, PROBE_TIMEOUT).await;
+        hero = Some(if hero_ok {
+            hero_url
+        } else {
+            header.clone().or_else(|| cover.clone()).unwrap_or_default()
+        });
+    }
+
+    ProbeOutcome {
+        cover_url: cover,
+        header_url: header,
+        hero_url: hero,
+    }
+}
+
 impl ArtworkResolver {
     pub fn new(http: HttpClient, local_steam: Arc<LocalSteam>, cache_file: PathBuf) -> Self {
         let cache = load_cache_from_disk(&cache_file);
@@ -410,6 +513,7 @@ impl ArtworkResolver {
             cache_file,
             cache: Mutex::new(cache),
             local_paths: Mutex::new(HashMap::new()),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -477,9 +581,11 @@ impl ArtworkResolver {
 
         let mut dirty = false;
         if !needs_lookup.is_empty() {
-            for chunk in needs_lookup.chunks(STORE_BROWSE_CHUNK_SIZE) {
-                self.fetch_store_browse_chunk(chunk).await;
-            }
+            let chunks: Vec<Vec<i32>> = needs_lookup
+                .chunks(STORE_BROWSE_CHUNK_SIZE)
+                .map(<[i32]>::to_vec)
+                .collect();
+            self.fetch_store_browse_chunks_bounded(&chunks).await;
 
             let still_missing: Vec<i32> = needs_lookup
                 .iter()
@@ -490,9 +596,7 @@ impl ArtworkResolver {
                     })
                 })
                 .collect();
-            for app_id in still_missing {
-                self.probe_fallback(app_id).await;
-            }
+            self.probe_unresolved_bounded(&still_missing).await;
             dirty = true;
         }
 
@@ -589,6 +693,8 @@ impl ArtworkResolver {
     }
 
     pub fn save_cache(&self) {
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let _save_guard = lock(&self.save_lock);
         let snapshot = lock(&self.cache).clone();
         let Ok(bytes) = serde_json::to_vec(&snapshot) else {
             return;
@@ -603,13 +709,10 @@ impl ArtworkResolver {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("artwork_v3.json");
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
+        let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .cache_file
-            .with_file_name(format!("{file_name}.{}.{nonce}.tmp", std::process::id()));
+            .with_file_name(format!("{file_name}.{}.{counter}.tmp", std::process::id()));
         if std::fs::write(&tmp_path, bytes).is_err() {
             return;
         }
@@ -651,7 +754,7 @@ impl ArtworkResolver {
             _ => cleaned(&entry.cover_url).or_else(|| cleaned(&entry.header_url)),
         }?;
 
-        if starts_with_ignore_ascii_case(&url, "http") {
+        if is_http_url(&url) {
             Some(ArtResolved::Url(url))
         } else {
             None
@@ -709,27 +812,34 @@ impl ArtworkResolver {
     }
 
     async fn fetch_store_browse_chunk(&self, app_ids: &[i32]) {
-        if app_ids.is_empty() {
-            return;
-        }
-        let input_json = serde_json::json!({
-            "ids": app_ids
-                .iter()
-                .map(|app_id| serde_json::json!({"appid": app_id}))
-                .collect::<Vec<_>>(),
-            "context": {"country_code": "US", "language": "english"},
-            "data_request": {"include_assets": true}
-        })
-        .to_string();
-        let Ok(mut url) = reqwest::Url::parse(STORE_BROWSE_URL) else {
-            return;
-        };
-        url.query_pairs_mut().append_pair("input_json", &input_json);
-        let Ok(json) = self.http.get_json(url.as_str(), STORE_BROWSE_TIMEOUT).await else {
-            return;
-        };
+        let parsed = fetch_store_browse_chunk_data(&self.http, app_ids).await;
+        self.apply_store_browse_items(parsed);
+    }
 
-        let parsed = parse_store_browse_items(&json);
+    async fn fetch_store_browse_chunks_bounded(&self, chunks: &[Vec<i32>]) {
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut iter = chunks.iter();
+        for _ in 0..MAX_CONCURRENCY {
+            let Some(chunk) = iter.next() else {
+                break;
+            };
+            let http = self.http.clone();
+            let app_ids = chunk.clone();
+            join_set.spawn(async move { fetch_store_browse_chunk_data(&http, &app_ids).await });
+        }
+        while let Some(result) = join_set.join_next().await {
+            if let Ok(parsed) = result {
+                self.apply_store_browse_items(parsed);
+            }
+            if let Some(chunk) = iter.next() {
+                let http = self.http.clone();
+                let app_ids = chunk.clone();
+                join_set.spawn(async move { fetch_store_browse_chunk_data(&http, &app_ids).await });
+            }
+        }
+    }
+
+    fn apply_store_browse_items(&self, parsed: Vec<(i32, CachedArtworkEntry)>) {
         if parsed.is_empty() {
             return;
         }
@@ -754,71 +864,51 @@ impl ArtworkResolver {
             return;
         }
         let snapshot = self.cache_lookup(app_id).unwrap_or_default();
-        if has_text(&snapshot.cover_url) && has_text(&snapshot.header_url) {
-            let mut cache = lock(&self.cache);
-            let entry = cache.entry(app_id).or_default();
-            entry.checked_at_unix_sec = unix_now_sec();
-            return;
+        let outcome = probe_fallback_data(&self.http, app_id, &snapshot).await;
+        self.apply_probe_outcome(app_id, outcome);
+    }
+
+    async fn probe_unresolved_bounded(&self, app_ids: &[i32]) {
+        let snapshots: Vec<(i32, CachedArtworkEntry)> = app_ids
+            .iter()
+            .map(|app_id| (*app_id, self.cache_lookup(*app_id).unwrap_or_default()))
+            .collect();
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut iter = snapshots.into_iter();
+        for _ in 0..MAX_CONCURRENCY {
+            let Some((app_id, snapshot)) = iter.next() else {
+                break;
+            };
+            let http = self.http.clone();
+            join_set.spawn(
+                async move { (app_id, probe_fallback_data(&http, app_id, &snapshot).await) },
+            );
         }
-
-        let cover_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/library_600x900.jpg");
-        let header_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/header.jpg");
-        let main_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/capsule_616x353.jpg");
-        let hero_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/library_hero.jpg");
-
-        let (cover_ok, header_ok) = tokio::join!(
-            self.http.head_ok(&cover_url, PROBE_TIMEOUT),
-            self.http.head_ok(&header_url, PROBE_TIMEOUT),
-        );
-        let main_ok = if !header_ok {
-            self.http.head_ok(&main_url, PROBE_TIMEOUT).await
-        } else {
-            false
-        };
-
-        let mut cover = cleaned(&snapshot.cover_url);
-        let mut header = cleaned(&snapshot.header_url);
-        let mut hero = cleaned(&snapshot.hero_url);
-
-        if cover_ok && cover.is_none() {
-            cover = Some(cover_url);
-        }
-        if header_ok {
-            if header.is_none() {
-                header = Some(header_url.clone());
+        while let Some(result) = join_set.join_next().await {
+            if let Ok((app_id, outcome)) = result {
+                self.apply_probe_outcome(app_id, outcome);
             }
-            if cover.is_none() {
-                cover = Some(header_url);
-            }
-        } else if main_ok {
-            if header.is_none() {
-                header = Some(main_url.clone());
-            }
-            if cover.is_none() {
-                cover = Some(main_url);
+            if let Some((app_id, snapshot)) = iter.next() {
+                let http = self.http.clone();
+                join_set.spawn(async move {
+                    (app_id, probe_fallback_data(&http, app_id, &snapshot).await)
+                });
             }
         }
+    }
 
-        if hero.is_none() && (cover.is_some() || header.is_some()) {
-            let hero_ok = self.http.head_ok(&hero_url, PROBE_TIMEOUT).await;
-            hero = Some(if hero_ok {
-                hero_url
-            } else {
-                header.clone().or_else(|| cover.clone()).unwrap_or_default()
-            });
-        }
-
+    fn apply_probe_outcome(&self, app_id: i32, outcome: ProbeOutcome) {
         let now = unix_now_sec();
         let mut cache = lock(&self.cache);
         let entry = cache.entry(app_id).or_default();
         if !has_text(&entry.cover_url) {
-            entry.cover_url = cover;
+            entry.cover_url = outcome.cover_url;
         }
         if !has_text(&entry.header_url) {
-            entry.header_url = header;
+            entry.header_url = outcome.header_url;
         }
         if !has_text(&entry.hero_url) {
-            entry.hero_url = hero;
+            entry.hero_url = outcome.hero_url;
         }
         entry.checked_at_unix_sec = now;
     }
@@ -937,6 +1027,7 @@ mod tests {
             Some("Game")
         );
         assert_eq!(strip_test_server_suffix("Test Server"), None);
+        assert_eq!(strip_test_server_suffix("Normal "), None);
         assert_eq!(strip_test_server_suffix(""), None);
     }
 
@@ -1295,6 +1386,43 @@ mod tests {
         assert_eq!(reloaded.try_get_cached(730), resolver.try_get_cached(730));
     }
 
+    #[test]
+    fn concurrent_save_cache_is_serialized_and_leaves_valid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolver = new_resolver(&tmp);
+        for app_id in 1..=8 {
+            let mut common = KeyValue::with_name("common");
+            common.set(
+                "header_image",
+                leaf("header_image", &format!("h{app_id}.jpg")),
+            );
+            resolver.ingest_pics_common(app_id, &common);
+        }
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| resolver.save_cache());
+            }
+        });
+
+        let reloaded = new_resolver_for_file(resolver.cache_file.clone());
+        for app_id in 1..=8 {
+            let entry = reloaded.try_get_cached(app_id).unwrap();
+            assert_eq!(
+                entry.header_url.as_deref(),
+                Some(format!("{BASE}steam/apps/{app_id}/h{app_id}.jpg").as_str())
+            );
+        }
+
+        let cache_dir = resolver.cache_file.parent().unwrap();
+        let names: Vec<String> = std::fs::read_dir(cache_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["artwork_v3.json".to_string()]);
+    }
+
     #[tokio::test]
     async fn enrich_games_empty_is_noop() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1380,5 +1508,32 @@ mod tests {
         assert_eq!(got_banner, Some(ArtResolved::LocalFile(header.clone())));
         assert_eq!(got_header, Some(ArtResolved::LocalFile(header)));
         assert_eq!(got_hero, Some(ArtResolved::LocalFile(hero)));
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_non_http_cached_url_without_network() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_steam = tmp.path().join("steam");
+        std::fs::create_dir_all(&empty_steam).unwrap();
+        let previous = std::env::var("USM_STEAM_PATH").ok();
+        std::env::set_var("USM_STEAM_PATH", &empty_steam);
+        let resolver = new_resolver(&tmp);
+        lock(&resolver.cache).insert(
+            424_242,
+            CachedArtworkEntry {
+                cover_url: Some("ftp://example.invalid/cover.jpg".to_string()),
+                header_url: None,
+                hero_url: None,
+                parent_app_id: 0,
+                checked_at_unix_sec: unix_now_sec(),
+            },
+        );
+        let got = resolver.resolve(424_242, "cover").await;
+        match previous {
+            Some(value) => std::env::set_var("USM_STEAM_PATH", value),
+            None => std::env::remove_var("USM_STEAM_PATH"),
+        }
+        assert_eq!(got, None);
     }
 }
