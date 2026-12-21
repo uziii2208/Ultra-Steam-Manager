@@ -138,16 +138,18 @@ pub fn parse_global_percentages(json: &Value) -> HashMap<String, f64> {
         if !percent.is_finite() {
             continue;
         }
-        // The C# dictionary is OrdinalIgnoreCase; replace any existing key that
-        // differs only by case so lookups behave the same way.
+        // The C# dictionary is OrdinalIgnoreCase: a case-variant duplicate
+        // updates the existing entry's value while keeping the first key's
+        // casing.
         let existing = percents
             .keys()
             .find(|key| key.eq_ignore_ascii_case(name))
             .cloned();
         if let Some(key) = existing {
-            percents.remove(&key);
+            percents.insert(key, percent);
+        } else {
+            percents.insert(name.to_string(), percent);
         }
-        percents.insert(name.to_string(), percent);
     }
     percents
 }
@@ -162,8 +164,14 @@ pub async fn fetch_global_percentages(http: &HttpClient, app_id: i32) -> HashMap
     }
 }
 
-fn round_two(value: f64) -> f64 {
-    let rounded = (value * 100.0).round() / 100.0;
+fn round_scaled(value: f64, scale: f64) -> f64 {
+    // Match C# Math.Round default (MidpointRounding.ToEven). If scaling a huge
+    // finite value overflows to infinity, keep the original finite value.
+    let scaled = value * scale;
+    if !scaled.is_finite() {
+        return value;
+    }
+    let rounded = scaled.round_ties_even() / scale;
     if rounded == 0.0 {
         0.0
     } else {
@@ -171,13 +179,12 @@ fn round_two(value: f64) -> f64 {
     }
 }
 
+fn round_two(value: f64) -> f64 {
+    round_scaled(value, 100.0)
+}
+
 fn round_four(value: f64) -> f64 {
-    let rounded = (value * 10000.0).round() / 10000.0;
-    if rounded == 0.0 {
-        0.0
-    } else {
-        rounded
-    }
+    round_scaled(value, 10000.0)
 }
 
 fn lookup_percent_ignore_case(percents: &HashMap<String, f64>, id: &str) -> Option<f64> {
@@ -702,6 +709,43 @@ mod tests {
     }
 
     #[test]
+    fn rounding_uses_ties_even_and_guards_overflow() {
+        // C# Math.Round uses MidpointRounding.ToEven by default.
+        assert_eq!(round_two(50.125), 50.12);
+        assert_eq!(round_two(50.375), 50.38);
+        assert_eq!(round_four(1.03125), 1.0312);
+        assert_eq!(round_four(1.09375), 1.0938);
+        // Scaling overflows to infinity: keep the finite original value.
+        assert_eq!(round_two(f64::MAX), f64::MAX);
+        assert_eq!(round_four(f64::MAX), f64::MAX);
+        assert_eq!(round_two(-0.0).to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn compose_rounds_midpoints_to_even() {
+        let schema = ParsedSamSchema {
+            game_name: "G".to_string(),
+            achievements: vec![ach("MID", 12, 0)],
+            stats: vec![stat("MidFloat", 13, StatKind::Float, 0.0)],
+        };
+        let raw_stats: HashMap<u32, u32> = [(13u32, encode_stat_value(StatKind::Float, 1.03125))]
+            .into_iter()
+            .collect();
+        let percents: HashMap<String, f64> = [("mid".to_string(), 50.125)].into_iter().collect();
+        let data = compose_sam_data_with_percents(
+            1,
+            "",
+            "src",
+            &schema,
+            &raw_stats,
+            &HashMap::new(),
+            &percents,
+        );
+        assert_eq!(data.achievements[0].global_percent, Some(50.12));
+        assert_eq!(data.stats[0].value, 1.0312);
+    }
+
+    #[test]
     fn compose_fallback_name_and_unlock_time_rules() {
         let mut fixture = compose_fixture();
         let schema = fixture.schema;
@@ -770,15 +814,27 @@ mod tests {
                     {"name": "   ", "percent": 5.0},
                     {"percent": 1.0},
                     "junk",
-                    {"name": "AchBool", "percent": true}
+                    {"name": "AchBool", "percent": true},
+                    {"name": "DupKey", "percent": 10.0},
+                    {"name": "dupkey", "percent": 20.0}
                 ]
             }
         });
         let percents = parse_global_percentages(&json);
-        assert_eq!(percents.len(), 3);
+        assert_eq!(percents.len(), 4);
         assert_eq!(percents.get("AchOne"), Some(&12.345));
         assert_eq!(percents.get("AchTwo"), Some(&48.5));
         assert_eq!(percents.get("AchInt"), Some(&50.0));
+        // Case-variant duplicate updates the existing entry, keeps first casing.
+        assert_eq!(percents.get("DupKey"), Some(&20.0));
+        assert!(!percents.contains_key("dupkey"));
+        assert_eq!(
+            percents
+                .keys()
+                .filter(|key| key.eq_ignore_ascii_case("dupkey"))
+                .count(),
+            1
+        );
 
         assert!(parse_global_percentages(&json!({})).is_empty());
         assert!(parse_global_percentages(&json!({
@@ -896,16 +952,28 @@ mod tests {
         assert_eq!(body.game_id, Some(730));
         assert_eq!(body.crc_stats, Some(9));
 
-        // missing target job id falls back to the single pending waiter by game id
-        let rx = handler.wait_get(0, Some(731));
+        // mismatched target job id falls back to the pending waiter by game id
+        let rx = handler.wait_get(42, Some(731));
         let packet = PacketClientMsgProtobuf::new(
             EMsg::ClientGetUserStatsResponse,
-            get_response_packet(None, Some(731), 11),
+            get_response_packet(Some(999), Some(731), 11),
         )
         .unwrap();
         assert!(client.receive_test_packet_msg(&packet).await);
         let body = JobWaiter::wait_with_timeout(rx, TIMEOUT).await.unwrap();
         assert_eq!(body.crc_stats, Some(11));
+
+        // missing target job id and wrong game id fall back to the sole pending
+        // waiter
+        let rx = handler.wait_get(43, Some(732));
+        let packet = PacketClientMsgProtobuf::new(
+            EMsg::ClientGetUserStatsResponse,
+            get_response_packet(None, Some(733), 12),
+        )
+        .unwrap();
+        assert!(client.receive_test_packet_msg(&packet).await);
+        let body = JobWaiter::wait_with_timeout(rx, TIMEOUT).await.unwrap();
+        assert_eq!(body.crc_stats, Some(12));
 
         // malformed response is ignored (no error, waiter still pending)
         let rx = handler.wait_get(88, Some(999));
