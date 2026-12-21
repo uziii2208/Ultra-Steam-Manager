@@ -33,17 +33,21 @@ const HOME_STEAM_CANDIDATES: [&str; 5] = [
 
 /// Resolves the Steam install directory.
 ///
-/// `USM_STEAM_PATH` wins when it points to an existing directory; otherwise
-/// the first existing home-relative candidate is returned.
+/// `USM_STEAM_PATH`, then `STEAM_PATH`, then `STEAM_HOME` win when they point
+/// to an existing directory; otherwise the first existing home-relative
+/// candidate is returned.
 pub fn resolve_steam_install_path_with(
     get_env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(raw) = get_env("USM_STEAM_PATH") {
-        if !raw.trim().is_empty() {
-            let path = PathBuf::from(raw);
-            if path.is_dir() {
-                return Some(path);
+    for key in ["USM_STEAM_PATH", "STEAM_PATH", "STEAM_HOME"] {
+        if let Some(raw) = get_env(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return Some(path);
+                }
             }
         }
     }
@@ -440,6 +444,59 @@ mod tests {
             )
             .as_deref(),
             Some(steam_root.as_path())
+        );
+    }
+
+    #[test]
+    fn steam_path_and_steam_home_fallbacks_after_usm_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usm = tmp.path().join("usm");
+        let steam_path = tmp.path().join("steam-path");
+        let steam_home = tmp.path().join("steam-home");
+        for dir in [&usm, &steam_path, &steam_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let usm_s = usm.to_string_lossy().to_string();
+        let path_s = steam_path.to_string_lossy().to_string();
+        let home_s = steam_home.to_string_lossy().to_string();
+
+        let env_all = |k: &str| match k {
+            "USM_STEAM_PATH" => Some(usm_s.clone()),
+            "STEAM_PATH" => Some(path_s.clone()),
+            "STEAM_HOME" => Some(home_s.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_steam_install_path_with(env_all, None).as_deref(),
+            Some(usm.as_path())
+        );
+
+        let env_no_usm = |k: &str| match k {
+            "STEAM_PATH" => Some(path_s.clone()),
+            "STEAM_HOME" => Some(home_s.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_steam_install_path_with(env_no_usm, None).as_deref(),
+            Some(steam_path.as_path())
+        );
+
+        let env_home_only = |k: &str| (k == "STEAM_HOME").then(|| home_s.clone());
+        assert_eq!(
+            resolve_steam_install_path_with(env_home_only, None).as_deref(),
+            Some(steam_home.as_path())
+        );
+
+        // Non-existent STEAM_PATH falls through to STEAM_HOME, and whitespace is trimmed.
+        let missing_s = tmp.path().join("missing").to_string_lossy().to_string();
+        let env_missing_path = |k: &str| match k {
+            "STEAM_PATH" => Some(missing_s.clone()),
+            "STEAM_HOME" => Some(format!("  {home_s}  ")),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_steam_install_path_with(env_missing_path, None).as_deref(),
+            Some(steam_home.as_path())
         );
     }
 

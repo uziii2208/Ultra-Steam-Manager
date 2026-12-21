@@ -12,11 +12,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use steamkit::base::generated::steam_language::EResult;
 use steamkit::error::SteamError;
+use steamkit::steam::authentication::auth_poll_result::AuthPollResult;
 use steamkit::steam::authentication::auth_session_details::AuthSessionDetails;
 use steamkit::steam::authentication::credentials_auth_session::CredentialsAuthSession;
 use steamkit::steam::authentication::i_authenticator::IAuthenticator;
@@ -32,11 +33,13 @@ use crate::models::AccountProfile;
 
 use super::engine::{
     auth_result_from_steam_error, translate_auth_error, LoginResponse, SharedSender, SteamEngine,
+    ENGINE_SHUTTING_DOWN_MESSAGE,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEVICE_CONFIRM_WAIT: Duration = Duration::from_secs(25);
+const GUARD_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 
 const CONNECT_ERROR_MESSAGE: &str = "Không thể kết nối tới Steam CM.";
 const CONNECT_TIMEOUT_MESSAGE: &str = "Hết thời gian kết nối tới Steam CM.";
@@ -201,22 +204,99 @@ impl IAuthenticator for InteractiveGuardAuthenticator {
     }
 }
 
+/// Abstraction over the vendored `CredentialsAuthSession` so the engine guard
+/// flow can be exercised with a fake backend in unit tests.
+#[async_trait]
+trait GuardAuth: Send + Sync {
+    async fn send_steam_guard_code(
+        &self,
+        code: &str,
+        code_type: EAuthSessionGuardType,
+    ) -> Result<(), SteamError>;
+
+    async fn polling_wait_for_result(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<AuthPollResult, SteamError>;
+}
+
+struct CredentialsGuardAuth(Arc<CredentialsAuthSession>);
+
+#[async_trait]
+impl GuardAuth for CredentialsGuardAuth {
+    async fn send_steam_guard_code(
+        &self,
+        code: &str,
+        code_type: EAuthSessionGuardType,
+    ) -> Result<(), SteamError> {
+        self.0.send_steam_guard_code(code, code_type).await
+    }
+
+    async fn polling_wait_for_result(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<AuthPollResult, SteamError> {
+        self.0.polling_wait_for_result(cancellation).await
+    }
+}
+
 /// An in-flight credentials login waiting for Steam Guard completion.
 pub(crate) struct GuardSession {
     pending_id: String,
     username: String,
     authenticator: Arc<InteractiveGuardAuthenticator>,
-    auth_session: Arc<CredentialsAuthSession>,
+    auth_session: Arc<dyn GuardAuth>,
     client: Arc<SteamClient>,
     cancel: CancellationToken,
     pump_cancel: CancellationToken,
     pump_handle: Mutex<Option<JoinHandle<()>>>,
+    poll_handle: Mutex<Option<JoinHandle<()>>>,
     completed_tx: watch::Sender<Option<Result<AccountProfile, String>>>,
+    created_at: Instant,
+}
+
+impl GuardSession {
+    fn is_expired(&self, now: Instant, ttl: Duration) -> bool {
+        now.checked_duration_since(self.created_at)
+            .is_some_and(|age| age >= ttl)
+    }
 }
 
 /// Cancels, disconnects and aborts the background work of a guard session.
 pub(crate) async fn dispose_guard_session(session: &GuardSession) {
     session.cancel.cancel();
+    session.pump_cancel.cancel();
+    let has_result = session.completed_tx.borrow().is_some();
+    if !has_result {
+        let _ = session
+            .completed_tx
+            .send_replace(Some(Err(GUARD_NOT_FOUND_MESSAGE.to_string())));
+    }
+    let pump = {
+        let mut handle = session
+            .pump_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handle.take()
+    };
+    if let Some(handle) = pump {
+        handle.abort();
+    }
+    let poll = {
+        let mut handle = session
+            .poll_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handle.take()
+    };
+    if let Some(handle) = poll {
+        handle.abort();
+    }
+    session.client.disconnect().await;
+}
+
+async fn finish_guard_poll(session: &GuardSession, outcome: Result<AccountProfile, String>) {
+    let _ = session.completed_tx.send_replace(Some(outcome));
     session.pump_cancel.cancel();
     let pump = {
         let mut handle = session
@@ -229,6 +309,40 @@ pub(crate) async fn dispose_guard_session(session: &GuardSession) {
         handle.abort();
     }
     session.client.disconnect().await;
+}
+
+async fn poll_guard_to_completion(
+    engine: &Arc<SteamEngine>,
+    session: &Arc<GuardSession>,
+) -> Result<AccountProfile, String> {
+    // Never log `poll_result.refresh_token`; it only travels straight into
+    // `logon_for_guard` which persists it via Storage.
+    let result = session
+        .auth_session
+        .polling_wait_for_result(session.cancel.clone())
+        .await;
+    match result {
+        Ok(poll_result) => {
+            let account_name = if poll_result.account_name.trim().is_empty() {
+                session.username.clone()
+            } else {
+                poll_result.account_name.clone()
+            };
+            match engine
+                .logon_for_guard(
+                    &account_name,
+                    &poll_result.refresh_token,
+                    Some(&session.pending_id),
+                    &session.cancel,
+                )
+                .await
+            {
+                Ok(account) => Ok(account),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        Err(err) => Err(map_steam_auth_error(&err)),
+    }
 }
 
 fn lock_pending_guards(engine: &SteamEngine) -> MutexGuard<'_, HashMap<String, Arc<GuardSession>>> {
@@ -285,6 +399,115 @@ enum WaitOutcome {
     Closed,
 }
 
+enum CompletionWait {
+    Completed(Result<AccountProfile, String>),
+    TimedOut,
+    Closed,
+}
+
+enum SubmitWait {
+    Outcome(WaitOutcome),
+    TimedOut,
+}
+
+async fn wait_for_guard_completion(
+    completed_rx: &mut watch::Receiver<Option<Result<AccountProfile, String>>>,
+    wait: Duration,
+) -> CompletionWait {
+    let future = async {
+        if let Some(result) = completed_rx.borrow().clone() {
+            return CompletionWait::Completed(result);
+        }
+        match completed_rx.wait_for(|value| value.is_some()).await {
+            Ok(value) => match (*value).clone() {
+                Some(completed) => CompletionWait::Completed(completed),
+                None => CompletionWait::Closed,
+            },
+            Err(_) => CompletionWait::Closed,
+        }
+    };
+    match tokio::time::timeout(wait, future).await {
+        Ok(outcome) => outcome,
+        Err(_) => CompletionWait::TimedOut,
+    }
+}
+
+async fn wait_for_login_event(
+    completed_rx: &mut watch::Receiver<Option<Result<AccountProfile, String>>>,
+    prompt_rx: &mut watch::Receiver<Option<GuardPrompt>>,
+    wait: Duration,
+) -> Result<WaitOutcome, ()> {
+    let future = async {
+        loop {
+            if let Some(result) = completed_rx.borrow().clone() {
+                return WaitOutcome::Completed(result);
+            }
+            if let Some(prompt) = prompt_rx.borrow().clone() {
+                return WaitOutcome::Prompt(prompt);
+            }
+            tokio::select! {
+                result = completed_rx.wait_for(|value| value.is_some()) => {
+                    match result {
+                        Ok(value) => {
+                            if let Some(completed) = (*value).clone() {
+                                return WaitOutcome::Completed(completed);
+                            }
+                        }
+                        Err(_) => return WaitOutcome::Closed,
+                    }
+                }
+                changed = prompt_rx.changed() => {
+                    if changed.is_err() {
+                        return WaitOutcome::Closed;
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(wait, future).await.map_err(|_| ())
+}
+
+async fn wait_for_submit_outcome(
+    completed_rx: &mut watch::Receiver<Option<Result<AccountProfile, String>>>,
+    prompt_rx: &mut watch::Receiver<Option<GuardPrompt>>,
+    previous_sequence: u64,
+    wait: Duration,
+) -> SubmitWait {
+    let future = async {
+        loop {
+            if let Some(result) = completed_rx.borrow().clone() {
+                return WaitOutcome::Completed(result);
+            }
+            if let Some(prompt) = prompt_rx.borrow().clone() {
+                if prompt.sequence > previous_sequence {
+                    return WaitOutcome::Prompt(prompt);
+                }
+            }
+            tokio::select! {
+                result = completed_rx.wait_for(|value| value.is_some()) => {
+                    match result {
+                        Ok(value) => {
+                            if let Some(completed) = (*value).clone() {
+                                return WaitOutcome::Completed(completed);
+                            }
+                        }
+                        Err(_) => return WaitOutcome::Closed,
+                    }
+                }
+                changed = prompt_rx.changed() => {
+                    if changed.is_err() {
+                        return WaitOutcome::Closed;
+                    }
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(wait, future).await {
+        Ok(outcome) => SubmitWait::Outcome(outcome),
+        Err(_) => SubmitWait::TimedOut,
+    }
+}
+
 impl SteamEngine {
     async fn remove_guard_session(self: &Arc<Self>, pending_id: &str) {
         let removed = {
@@ -293,6 +516,94 @@ impl SteamEngine {
         };
         if let Some(session) = removed {
             dispose_guard_session(&session).await;
+        }
+    }
+
+    /// Cancels and disposes every pending credentials guard session.
+    pub(crate) async fn dispose_all_guard_sessions(self: &Arc<Self>) {
+        let sessions: Vec<Arc<GuardSession>> = {
+            let mut guards = lock_pending_guards(self);
+            guards.drain().map(|(_, session)| session).collect()
+        };
+        for session in sessions {
+            dispose_guard_session(&session).await;
+        }
+    }
+
+    /// Cancels and disposes every pending guard session except `keep_pending_id`.
+    pub(crate) async fn dispose_other_guard_sessions(self: &Arc<Self>, keep_pending_id: &str) {
+        let sessions: Vec<Arc<GuardSession>> = {
+            let mut guards = lock_pending_guards(self);
+            let keys: Vec<String> = guards
+                .keys()
+                .filter(|pending_id| pending_id.as_str() != keep_pending_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|pending_id| guards.remove(&pending_id))
+                .collect()
+        };
+        for session in sessions {
+            dispose_guard_session(&session).await;
+        }
+    }
+
+    async fn reap_expired_guard_sessions_with_ttl(self: &Arc<Self>, ttl: Duration, now: Instant) {
+        let expired: Vec<Arc<GuardSession>> = {
+            let mut guards = lock_pending_guards(self);
+            let keys: Vec<String> = guards
+                .iter()
+                .filter(|(_, session)| session.is_expired(now, ttl))
+                .map(|(pending_id, _)| pending_id.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|pending_id| guards.remove(&pending_id))
+                .collect()
+        };
+        for session in expired {
+            dispose_guard_session(&session).await;
+        }
+    }
+
+    async fn reap_expired_guard_sessions(self: &Arc<Self>) {
+        self.reap_expired_guard_sessions_with_ttl(GUARD_SESSION_TTL, Instant::now())
+            .await;
+    }
+
+    /// Cancels a pending Steam Guard login. Returns `true` if a live session
+    /// was found and disposed.
+    pub async fn cancel_guard_session(self: &Arc<Self>, pending_id: &str) -> bool {
+        let trimmed = pending_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.reap_expired_guard_sessions().await;
+        let removed = {
+            let mut guards = lock_pending_guards(self);
+            guards.remove(trimmed)
+        };
+        match removed {
+            Some(session) => {
+                dispose_guard_session(&session).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn wait_for_guard_login(
+        self: &Arc<Self>,
+        session: &Arc<GuardSession>,
+        completed_rx: &mut watch::Receiver<Option<Result<AccountProfile, String>>>,
+        prompt_rx: &mut watch::Receiver<Option<GuardPrompt>>,
+        wait: Duration,
+    ) -> Result<WaitOutcome, ()> {
+        match wait_for_login_event(completed_rx, prompt_rx, wait).await {
+            Ok(outcome) => Ok(outcome),
+            Err(()) => {
+                self.remove_guard_session(&session.pending_id).await;
+                Err(())
+            }
         }
     }
 
@@ -309,6 +620,13 @@ impl SteamEngine {
                 message: INVALID_CREDENTIALS_MESSAGE.to_string(),
             };
         }
+        if self.is_shutting_down() {
+            return LoginResponse::Error {
+                message: ENGINE_SHUTTING_DOWN_MESSAGE.to_string(),
+            };
+        }
+        self.reap_expired_guard_sessions().await;
+        self.dispose_all_guard_sessions().await;
 
         let client = SteamClient::new();
         let (connected_sender, connected_rx) = SharedSender::<Result<(), String>>::new();
@@ -404,91 +722,68 @@ impl SteamEngine {
         };
 
         let pending_id = authenticator.pending_id().to_string();
-        let auth_session = Arc::new(auth_session);
+        let auth_session: Arc<dyn GuardAuth> =
+            Arc::new(CredentialsGuardAuth(Arc::new(auth_session)));
         let (completed_tx, mut completed_rx) =
             watch::channel::<Option<Result<AccountProfile, String>>>(None);
         let session = Arc::new(GuardSession {
             pending_id: pending_id.clone(),
             username: trimmed_username.to_string(),
             authenticator: Arc::clone(&authenticator),
-            auth_session: Arc::clone(&auth_session),
+            auth_session,
             client: Arc::clone(&client),
             cancel: guard_cancel.clone(),
             pump_cancel: pump_cancel.clone(),
             pump_handle: Mutex::new(Some(pump_handle)),
+            poll_handle: Mutex::new(None),
             completed_tx: completed_tx.clone(),
+            created_at: Instant::now(),
         });
-        lock_pending_guards(self).insert(pending_id.clone(), Arc::clone(&session));
+        let (inserted, replaced) = {
+            let mut guards = lock_pending_guards(self);
+            if self.is_shutting_down() {
+                (false, Vec::new())
+            } else {
+                // Single active credentials login: replace (and drain) any
+                // guard session inserted by a concurrent login attempt.
+                let replaced: Vec<Arc<GuardSession>> =
+                    guards.drain().map(|(_, existing)| existing).collect();
+                guards.insert(pending_id.clone(), Arc::clone(&session));
+                (true, replaced)
+            }
+        };
+        for stale in replaced {
+            dispose_guard_session(&stale).await;
+        }
+        if !inserted {
+            dispose_guard_session(&session).await;
+            return LoginResponse::Error {
+                message: ENGINE_SHUTTING_DOWN_MESSAGE.to_string(),
+            };
+        }
 
         let poll_engine = Arc::clone(self);
         let poll_session = Arc::clone(&session);
-        tokio::spawn(async move {
-            // Never log `poll_result.refresh_token`; it only travels straight
-            // into `logon_with_refresh_token` which persists it via Storage.
-            let result = poll_session
-                .auth_session
-                .polling_wait_for_result(poll_session.cancel.clone())
-                .await;
-            let outcome: Result<AccountProfile, String> = match result {
-                Ok(poll_result) => {
-                    let account_name = if poll_result.account_name.trim().is_empty() {
-                        poll_session.username.clone()
-                    } else {
-                        poll_result.account_name.clone()
-                    };
-                    match poll_engine
-                        .logon_with_refresh_token(&account_name, &poll_result.refresh_token, None)
-                        .await
-                    {
-                        Ok(account) => Ok(account),
-                        Err(err) => Err(err.to_string()),
-                    }
-                }
-                Err(err) => Err(map_steam_auth_error(&err)),
-            };
-            let _ = poll_session.completed_tx.send_replace(Some(outcome));
-            poll_session.client.disconnect().await;
-            poll_session.pump_cancel.cancel();
-            let pump = {
-                let mut handle = poll_session
-                    .pump_handle
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                handle.take()
-            };
-            if let Some(handle) = pump {
-                handle.abort();
-            }
+        let poll_handle = tokio::spawn(async move {
+            let outcome = poll_guard_to_completion(&poll_engine, &poll_session).await;
+            finish_guard_poll(&poll_session, outcome).await;
         });
+        {
+            let mut handle = session
+                .poll_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *handle = Some(poll_handle);
+        }
 
-        let wait = tokio::time::timeout(AUTH_WAIT_TIMEOUT, async {
-            loop {
-                if let Some(result) = completed_rx.borrow().clone() {
-                    return WaitOutcome::Completed(result);
-                }
-                if let Some(prompt) = prompt_rx.borrow().clone() {
-                    return WaitOutcome::Prompt(prompt);
-                }
-                tokio::select! {
-                    result = completed_rx.wait_for(|value| value.is_some()) => {
-                        match result {
-                            Ok(value) => {
-                                if let Some(completed) = value.clone() {
-                                    return WaitOutcome::Completed(completed);
-                                }
-                            }
-                            Err(_) => return WaitOutcome::Closed,
-                        }
-                    }
-                    changed = prompt_rx.changed() => {
-                        if changed.is_err() {
-                            return WaitOutcome::Closed;
-                        }
-                    }
-                }
-            }
-        })
-        .await;
+        let wait = self
+            .wait_for_guard_login(
+                &session,
+                &mut completed_rx,
+                &mut prompt_rx,
+                AUTH_WAIT_TIMEOUT,
+            )
+            .await;
 
         match wait {
             Ok(WaitOutcome::Completed(Ok(account))) => {
@@ -510,7 +805,7 @@ impl SteamEngine {
                     message: GUARD_NOT_FOUND_MESSAGE.to_string(),
                 }
             }
-            Err(_) => {
+            Err(()) => {
                 self.remove_guard_session(&pending_id).await;
                 LoginResponse::Error {
                     message: AUTH_TIMEOUT_MESSAGE.to_string(),
@@ -526,17 +821,44 @@ impl SteamEngine {
         pending_id: &str,
         code: Option<&str>,
     ) -> LoginResponse {
+        self.submit_guard_code_with_timeouts(
+            pending_id,
+            code,
+            DEVICE_CONFIRM_WAIT,
+            AUTH_WAIT_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn submit_guard_code_with_timeouts(
+        self: &Arc<Self>,
+        pending_id: &str,
+        code: Option<&str>,
+        device_wait: Duration,
+        auth_wait: Duration,
+    ) -> LoginResponse {
         let trimmed_pending = pending_id.trim();
-        let session = if trimmed_pending.is_empty() {
-            None
-        } else {
-            lock_pending_guards(self).get(trimmed_pending).cloned()
+        if trimmed_pending.is_empty() {
+            return LoginResponse::Error {
+                message: GUARD_NOT_FOUND_MESSAGE.to_string(),
+            };
+        }
+        self.reap_expired_guard_sessions().await;
+        let session = {
+            let guards = lock_pending_guards(self);
+            guards.get(trimmed_pending).cloned()
         };
         let Some(session) = session else {
             return LoginResponse::Error {
                 message: GUARD_NOT_FOUND_MESSAGE.to_string(),
             };
         };
+        if session.is_expired(Instant::now(), GUARD_SESSION_TTL) {
+            self.remove_guard_session(trimmed_pending).await;
+            return LoginResponse::Error {
+                message: GUARD_NOT_FOUND_MESSAGE.to_string(),
+            };
+        }
         let trimmed_code = code.unwrap_or("").trim();
 
         if session.authenticator.current_guard_kind() == "device_confirm" {
@@ -556,31 +878,26 @@ impl SteamEngine {
             }
 
             let mut completed_rx = session.completed_tx.subscribe();
-            let wait = tokio::time::timeout(DEVICE_CONFIRM_WAIT, async {
-                if let Some(result) = completed_rx.borrow().clone() {
-                    return Some(result);
-                }
-                match completed_rx.wait_for(|value| value.is_some()).await {
-                    Ok(value) => value.clone(),
-                    Err(_) => Some(Err(GUARD_NOT_FOUND_MESSAGE.to_string())),
-                }
-            })
-            .await;
-
-            return match wait {
-                Ok(Some(Ok(account))) => {
+            return match wait_for_guard_completion(&mut completed_rx, device_wait).await {
+                CompletionWait::Completed(Ok(account)) => {
                     self.remove_guard_session(trimmed_pending).await;
                     LoginResponse::Authenticated { account }
                 }
-                Ok(Some(Err(message))) => {
+                CompletionWait::Completed(Err(message)) => {
                     self.remove_guard_session(trimmed_pending).await;
                     LoginResponse::Error { message }
                 }
-                _ => LoginResponse::GuardRequired {
+                CompletionWait::TimedOut => LoginResponse::GuardRequired {
                     pending_id: session.pending_id.clone(),
                     guard_kind: "device_confirm".to_string(),
                     hint: Some(DEVICE_CONFIRM_WAIT_HINT.to_string()),
                 },
+                CompletionWait::Closed => {
+                    self.remove_guard_session(trimmed_pending).await;
+                    LoginResponse::Error {
+                        message: GUARD_NOT_FOUND_MESSAGE.to_string(),
+                    }
+                }
             };
         }
 
@@ -603,56 +920,88 @@ impl SteamEngine {
             };
         }
 
-        let outcome = loop {
-            if let Some(result) = completed_rx.borrow().clone() {
-                break WaitOutcome::Completed(result);
-            }
-            if let Some(prompt) = prompt_rx.borrow().clone() {
-                if prompt.sequence > previous_sequence {
-                    break WaitOutcome::Prompt(prompt);
-                }
-            }
-            tokio::select! {
-                result = completed_rx.wait_for(|value| value.is_some()) => {
-                    match result {
-                        Ok(value) => {
-                            if let Some(completed) = value.clone() {
-                                break WaitOutcome::Completed(completed);
-                            }
-                        }
-                        Err(_) => break WaitOutcome::Closed,
-                    }
-                }
-                changed = prompt_rx.changed() => {
-                    if changed.is_err() {
-                        break WaitOutcome::Closed;
-                    }
-                }
-            }
-        };
-
-        match outcome {
-            WaitOutcome::Completed(Ok(account)) => {
+        match wait_for_submit_outcome(
+            &mut completed_rx,
+            &mut prompt_rx,
+            previous_sequence,
+            auth_wait,
+        )
+        .await
+        {
+            SubmitWait::Outcome(WaitOutcome::Completed(Ok(account))) => {
                 self.remove_guard_session(trimmed_pending).await;
                 LoginResponse::Authenticated { account }
             }
-            WaitOutcome::Completed(Err(message)) => {
+            SubmitWait::Outcome(WaitOutcome::Completed(Err(message))) => {
                 self.remove_guard_session(trimmed_pending).await;
                 LoginResponse::Error { message }
             }
-            WaitOutcome::Prompt(prompt) => LoginResponse::GuardRequired {
+            SubmitWait::Outcome(WaitOutcome::Prompt(prompt)) => LoginResponse::GuardRequired {
                 pending_id: session.pending_id.clone(),
                 guard_kind: prompt.guard_kind,
                 hint: prompt.hint,
             },
-            WaitOutcome::Closed => {
+            SubmitWait::Outcome(WaitOutcome::Closed) => {
                 self.remove_guard_session(trimmed_pending).await;
                 LoginResponse::Error {
                     message: GUARD_NOT_FOUND_MESSAGE.to_string(),
                 }
             }
+            SubmitWait::TimedOut => {
+                self.remove_guard_session(trimmed_pending).await;
+                LoginResponse::Error {
+                    message: AUTH_TIMEOUT_MESSAGE.to_string(),
+                }
+            }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_guard_session(engine: &Arc<SteamEngine>) -> String {
+    struct NoopGuardAuth;
+
+    #[async_trait]
+    impl GuardAuth for NoopGuardAuth {
+        async fn send_steam_guard_code(
+            &self,
+            _code: &str,
+            _code_type: EAuthSessionGuardType,
+        ) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        async fn polling_wait_for_result(
+            &self,
+            cancellation: CancellationToken,
+        ) -> Result<AuthPollResult, SteamError> {
+            cancellation.cancelled().await;
+            Err(SteamError::Cancelled)
+        }
+    }
+
+    let pending_id = format!("test-{}", random_hex_32());
+    let cancel = CancellationToken::new();
+    let authenticator = Arc::new(InteractiveGuardAuthenticator::with_cancel(
+        "tester".to_string(),
+        cancel.clone(),
+    ));
+    let (completed_tx, _) = watch::channel(None);
+    let session = Arc::new(GuardSession {
+        pending_id: pending_id.clone(),
+        username: "tester".to_string(),
+        authenticator,
+        auth_session: Arc::new(NoopGuardAuth),
+        client: SteamClient::new(),
+        cancel,
+        pump_cancel: CancellationToken::new(),
+        pump_handle: Mutex::new(None),
+        poll_handle: Mutex::new(None),
+        completed_tx,
+        created_at: Instant::now(),
+    });
+    lock_pending_guards(engine).insert(pending_id.clone(), session);
+    pending_id
 }
 
 #[cfg(test)]
@@ -681,6 +1030,119 @@ mod tests {
         })
         .await
         .expect("prompt timeout")
+    }
+
+    enum FakePoll {
+        Pending,
+        ReturnAfterCancel(AuthPollResult),
+    }
+
+    struct FakeGuardAuth {
+        sent: Mutex<Vec<(String, EAuthSessionGuardType)>>,
+        poll: Mutex<FakePoll>,
+    }
+
+    impl FakeGuardAuth {
+        fn new() -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                poll: Mutex::new(FakePoll::Pending),
+            }
+        }
+
+        fn return_after_cancel(&self, result: AuthPollResult) {
+            *self
+                .poll
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                FakePoll::ReturnAfterCancel(result);
+        }
+
+        fn sent_codes(&self) -> Vec<(String, EAuthSessionGuardType)> {
+            self.sent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl GuardAuth for FakeGuardAuth {
+        async fn send_steam_guard_code(
+            &self,
+            code: &str,
+            code_type: EAuthSessionGuardType,
+        ) -> Result<(), SteamError> {
+            self.sent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((code.to_string(), code_type));
+            Ok(())
+        }
+
+        async fn polling_wait_for_result(
+            &self,
+            cancellation: CancellationToken,
+        ) -> Result<AuthPollResult, SteamError> {
+            let behavior = {
+                let poll = self
+                    .poll
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match &*poll {
+                    FakePoll::Pending => None,
+                    FakePoll::ReturnAfterCancel(result) => Some(result.clone()),
+                }
+            };
+            cancellation.cancelled().await;
+            match behavior {
+                Some(result) => Ok(result),
+                None => Err(SteamError::Cancelled),
+            }
+        }
+    }
+
+    fn sample_account() -> AccountProfile {
+        AccountProfile {
+            key: "steamkit:76561198000000000".into(),
+            mode: "steamkit".into(),
+            steam_id: "76561198000000000".into(),
+            username: "alice".into(),
+            persona_name: "Alice".into(),
+            avatar_url: None,
+            persona_state: "Online".into(),
+            custom_status: None,
+        }
+    }
+
+    fn make_guard_session(
+        pending_id: &str,
+        auth: Arc<dyn GuardAuth>,
+        created_at: Instant,
+    ) -> Arc<GuardSession> {
+        let cancel = CancellationToken::new();
+        let authenticator = Arc::new(InteractiveGuardAuthenticator::with_cancel(
+            "alice".to_string(),
+            cancel.clone(),
+        ));
+        let (completed_tx, _) = watch::channel(None);
+        Arc::new(GuardSession {
+            pending_id: pending_id.to_string(),
+            username: "alice".to_string(),
+            authenticator,
+            auth_session: auth,
+            client: SteamClient::new(),
+            cancel,
+            pump_cancel: CancellationToken::new(),
+            pump_handle: Mutex::new(None),
+            poll_handle: Mutex::new(None),
+            completed_tx,
+            created_at,
+        })
+    }
+
+    fn insert_guard(engine: &Arc<SteamEngine>, session: &Arc<GuardSession>) {
+        lock_pending_guards(engine).insert(session.pending_id.clone(), Arc::clone(session));
     }
 
     #[tokio::test]
@@ -857,5 +1319,392 @@ mod tests {
             sequence: 3,
         };
         assert_eq!(prompt.clone(), prompt);
+    }
+
+    #[tokio::test]
+    async fn cancel_guard_session_cancels_device_code_waiter_engine_path() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-cancel",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        insert_guard(&engine, &session);
+        let mut prompt_rx = session.authenticator.subscribe_prompt();
+        let waiter_auth = Arc::clone(&session.authenticator);
+        let waiter = tokio::spawn(async move { waiter_auth.get_device_code(false).await });
+        wait_prompt_after(&mut prompt_rx, 0).await;
+
+        assert!(engine.cancel_guard_session("p-cancel").await);
+        assert!(!engine.cancel_guard_session("p-cancel").await);
+        assert!(!engine.cancel_guard_session("missing").await);
+        assert!(!lock_pending_guards(&engine).contains_key("p-cancel"));
+        assert!(session.cancel.is_cancelled());
+        assert!(waiter.await.unwrap().is_err());
+        assert!(matches!(
+            session.completed_tx.borrow().clone(),
+            Some(Err(message)) if message == GUARD_NOT_FOUND_MESSAGE
+        ));
+    }
+
+    #[tokio::test]
+    async fn submit_guard_code_wrong_code_reprompts_then_completion_removes_session() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-reprompt",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        insert_guard(&engine, &session);
+        let mut prompt_rx = session.authenticator.subscribe_prompt();
+        let driver_auth = Arc::clone(&session.authenticator);
+        let completed_tx = session.completed_tx.clone();
+        let expected_account = sample_account();
+        let driver_account = expected_account.clone();
+        let driver = tokio::spawn(async move {
+            let first = driver_auth.get_device_code(false).await.unwrap();
+            assert_eq!(first, "WRONG");
+            let second = driver_auth.get_device_code(true).await.unwrap();
+            assert_eq!(second, "RIGHT");
+            let _ = completed_tx.send_replace(Some(Ok(driver_account)));
+        });
+        assert_eq!(wait_prompt_after(&mut prompt_rx, 0).await.sequence, 1);
+
+        let reprompt = engine.submit_guard_code("p-reprompt", Some("WRONG")).await;
+        assert_eq!(
+            reprompt,
+            LoginResponse::GuardRequired {
+                pending_id: "p-reprompt".into(),
+                guard_kind: "device_code".into(),
+                hint: Some("Mã Steam Guard không chính xác, vui lòng nhập mã mới.".into()),
+            }
+        );
+        assert!(lock_pending_guards(&engine).contains_key("p-reprompt"));
+
+        let authenticated = engine.submit_guard_code("p-reprompt", Some("RIGHT")).await;
+        assert_eq!(
+            authenticated,
+            LoginResponse::Authenticated {
+                account: expected_account
+            }
+        );
+        assert!(!lock_pending_guards(&engine).contains_key("p-reprompt"));
+        assert!(session.cancel.is_cancelled());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_guard_code_terminal_error_removes_pending_session() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-terminal-err",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        insert_guard(&engine, &session);
+        let mut prompt_rx = session.authenticator.subscribe_prompt();
+        let driver_auth = Arc::clone(&session.authenticator);
+        let completed_tx = session.completed_tx.clone();
+        let driver = tokio::spawn(async move {
+            let _ = driver_auth.get_device_code(false).await.unwrap();
+            let _ = completed_tx.send_replace(Some(Err("Mã không hợp lệ.".to_string())));
+        });
+        wait_prompt_after(&mut prompt_rx, 0).await;
+
+        let response = engine
+            .submit_guard_code("p-terminal-err", Some("ABCDE"))
+            .await;
+        assert_eq!(
+            response,
+            LoginResponse::Error {
+                message: "Mã không hợp lệ.".into()
+            }
+        );
+        assert!(!lock_pending_guards(&engine).contains_key("p-terminal-err"));
+        assert!(session.cancel.is_cancelled());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_confirm_empty_code_times_out_to_guard_required_hint() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-confirm",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        assert!(session
+            .authenticator
+            .accept_device_confirmation()
+            .await
+            .unwrap());
+        insert_guard(&engine, &session);
+
+        let response = engine
+            .submit_guard_code_with_timeouts(
+                "p-confirm",
+                None,
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert_eq!(
+            response,
+            LoginResponse::GuardRequired {
+                pending_id: "p-confirm".into(),
+                guard_kind: "device_confirm".into(),
+                hint: Some("Đang chờ xác nhận trên ứng dụng Steam Mobile...".into()),
+            }
+        );
+        assert!(lock_pending_guards(&engine).contains_key("p-confirm"));
+        assert!(!session.cancel.is_cancelled());
+        assert!(auth.sent_codes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn device_confirm_code_is_sent_and_waits_before_timeout() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-confirm-code",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        assert!(session
+            .authenticator
+            .accept_device_confirmation()
+            .await
+            .unwrap());
+        insert_guard(&engine, &session);
+
+        let response = engine
+            .submit_guard_code_with_timeouts(
+                "p-confirm-code",
+                Some("  ABCDE "),
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert_eq!(
+            response,
+            LoginResponse::GuardRequired {
+                pending_id: "p-confirm-code".into(),
+                guard_kind: "device_confirm".into(),
+                hint: Some("Đang chờ xác nhận trên ứng dụng Steam Mobile...".into()),
+            }
+        );
+        assert_eq!(
+            auth.sent_codes(),
+            vec![(
+                "ABCDE".to_string(),
+                EAuthSessionGuardType::KEAuthSessionGuardTypeDeviceCode
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn device_confirm_completed_result_removes_session() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-confirm-done",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        assert!(session
+            .authenticator
+            .accept_device_confirmation()
+            .await
+            .unwrap());
+        let expected_account = sample_account();
+        let _ = session
+            .completed_tx
+            .send_replace(Some(Ok(expected_account.clone())));
+        insert_guard(&engine, &session);
+
+        let response = engine
+            .submit_guard_code_with_timeouts(
+                "p-confirm-done",
+                None,
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert_eq!(
+            response,
+            LoginResponse::Authenticated {
+                account: expected_account
+            }
+        );
+        assert!(!lock_pending_guards(&engine).contains_key("p-confirm-done"));
+        assert!(session.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn submit_guard_code_wait_timeout_disposes_session() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let session = make_guard_session(
+            "p-submit-timeout",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        let mut prompt_rx = session.authenticator.subscribe_prompt();
+        let waiter_auth = Arc::clone(&session.authenticator);
+        let waiter = tokio::spawn(async move { waiter_auth.get_device_code(false).await });
+        wait_prompt_after(&mut prompt_rx, 0).await;
+        insert_guard(&engine, &session);
+
+        let response = engine
+            .submit_guard_code_with_timeouts(
+                "p-submit-timeout",
+                Some("ABCDE"),
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert_eq!(
+            response,
+            LoginResponse::Error {
+                message: "Hết thời gian xác thực Steam.".into()
+            }
+        );
+        assert!(!lock_pending_guards(&engine).contains_key("p-submit-timeout"));
+        assert!(session.cancel.is_cancelled());
+        assert_eq!(waiter.await.unwrap().unwrap(), "ABCDE");
+    }
+
+    #[tokio::test]
+    async fn expired_guard_sessions_are_reaped_and_rejected() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let old = make_guard_session(
+            "p-old",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now() - Duration::from_secs(120),
+        );
+        let fresh = make_guard_session(
+            "p-fresh",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        insert_guard(&engine, &old);
+        insert_guard(&engine, &fresh);
+
+        engine
+            .reap_expired_guard_sessions_with_ttl(Duration::from_secs(60), Instant::now())
+            .await;
+        assert!(!lock_pending_guards(&engine).contains_key("p-old"));
+        assert!(old.cancel.is_cancelled());
+        assert!(lock_pending_guards(&engine).contains_key("p-fresh"));
+        assert!(!fresh.cancel.is_cancelled());
+
+        let stale = make_guard_session(
+            "p-stale-submit",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now() - Duration::from_secs(700),
+        );
+        insert_guard(&engine, &stale);
+        let response = engine
+            .submit_guard_code("p-stale-submit", Some("ABCDE"))
+            .await;
+        assert_eq!(
+            response,
+            LoginResponse::Error {
+                message: "Phiên xác thực Steam Guard không tồn tại hoặc đã hoàn tất.".into()
+            }
+        );
+        assert!(!lock_pending_guards(&engine).contains_key("p-stale-submit"));
+        assert!(stale.cancel.is_cancelled());
+
+        assert!(engine.cancel_guard_session("p-fresh").await);
+        assert!(!engine.cancel_guard_session("p-fresh").await);
+        assert!(fresh.cancel.is_cancelled());
+        assert!(lock_pending_guards(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispose_all_guard_sessions_drains_and_cancels() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        let first = make_guard_session(
+            "p-one",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        let second = make_guard_session("p-two", auth as Arc<dyn GuardAuth>, Instant::now());
+        insert_guard(&engine, &first);
+        insert_guard(&engine, &second);
+
+        engine.dispose_all_guard_sessions().await;
+        assert!(lock_pending_guards(&engine).is_empty());
+        assert!(first.cancel.is_cancelled());
+        assert!(second.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn timed_out_guard_does_not_commit_logon() {
+        let (_dir, engine) = test_engine();
+        let auth = Arc::new(FakeGuardAuth::new());
+        auth.return_after_cancel(AuthPollResult {
+            account_name: "alice".into(),
+            refresh_token: "refresh-token".into(),
+            ..AuthPollResult::default()
+        });
+        let session = make_guard_session(
+            "p-timeout-logon",
+            Arc::clone(&auth) as Arc<dyn GuardAuth>,
+            Instant::now(),
+        );
+        insert_guard(&engine, &session);
+        let mut completed_rx = session.completed_tx.subscribe();
+        let mut prompt_rx = session.authenticator.subscribe_prompt();
+        let poll_engine = Arc::clone(&engine);
+        let poll_session = Arc::clone(&session);
+        let poll_task =
+            tokio::spawn(
+                async move { poll_guard_to_completion(&poll_engine, &poll_session).await },
+            );
+
+        let timed_out = engine
+            .wait_for_guard_login(
+                &session,
+                &mut completed_rx,
+                &mut prompt_rx,
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(timed_out.is_err());
+        assert!(session.cancel.is_cancelled());
+        assert!(!lock_pending_guards(&engine).contains_key("p-timeout-logon"));
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), poll_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap_err(),
+            "Phiên đăng nhập đã bị hủy hoặc thay thế."
+        );
+        assert!(engine.saved_accounts().is_empty());
+        assert!(engine.active_account().is_none());
+        assert!(!engine.is_cm_logged_on());
+    }
+
+    #[tokio::test]
+    async fn login_with_credentials_rejected_after_shutdown() {
+        let (_dir, engine) = test_engine();
+        engine.shutdown().await;
+        assert_eq!(
+            engine.login_with_credentials("alice", "password").await,
+            LoginResponse::Error {
+                message: "Ứng dụng đang tắt, không thể đăng nhập.".into()
+            }
+        );
+        assert!(lock_pending_guards(&engine).is_empty());
     }
 }
