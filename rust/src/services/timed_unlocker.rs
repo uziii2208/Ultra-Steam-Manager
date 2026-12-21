@@ -100,6 +100,10 @@ impl TimedUnlocker {
         idle_while_unlocking: bool,
         skip_hidden: bool,
     ) -> Result<TimedUnlockerState, EngineError> {
+        // Hold the state lock across the storage write so a concurrent loop
+        // persisting its queue snapshot cannot overwrite this config after we
+        // read state. This matches run_loop's state -> storage lock order.
+        let mut state = self.lock_state();
         let (min_sec, max_sec) = clamp_intervals(interval_min_sec, interval_max_sec);
         let cleaned = clean_queue(&queue, |app_id| self.engine.get_known_game_name(app_id));
         let settings = StoredTimedUnlockerSettings {
@@ -111,17 +115,13 @@ impl TimedUnlocker {
         };
         self.storage.save_timed_unlocker_settings(&settings)?;
 
-        let mut state = self.lock_state();
         state.interval_min_sec = min_sec;
         state.interval_max_sec = max_sec;
         state.idle_while_unlocking = idle_while_unlocking;
         state.skip_hidden = skip_hidden;
         state.queue = cleaned;
         if !state.is_running {
-            state.current_app_id = None;
-            state.current_app_name = None;
-            state.next_achievement_name = None;
-            state.next_unlock_at_ms = None;
+            clear_transient_state(&mut state);
         }
         Ok(state.clone())
     }
@@ -186,10 +186,7 @@ impl TimedUnlocker {
         let (ct, task) = {
             let mut state = self.lock_state();
             state.is_running = false;
-            state.next_unlock_at_ms = None;
-            state.next_achievement_name = None;
-            state.current_app_id = None;
-            state.current_app_name = None;
+            clear_transient_state(&mut state);
             (self.lock_cts().take(), self.lock_task().take())
         };
         if let Some(ct) = ct {
@@ -201,6 +198,14 @@ impl TimedUnlocker {
         self.engine
             .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
             .await;
+        // A loop that passed its cancellation check just before stop() could
+        // have written transient fields while the task was being aborted;
+        // clear them again after the task is fully joined.
+        {
+            let mut state = self.lock_state();
+            state.is_running = false;
+            clear_transient_state(&mut state);
+        }
         self.get_state()
     }
 
@@ -243,18 +248,25 @@ impl TimedUnlocker {
             let candidates = select_achievement_candidates(&sam.achievements, skip_hidden);
             if candidates.is_empty() {
                 // Finished game: drop it from the queue and persist.
-                let mut state = self.lock_state();
-                state
-                    .queue
-                    .retain(|queued| queued.app_id != head_game.app_id);
-                let settings = StoredTimedUnlockerSettings {
-                    interval_min_sec: state.interval_min_sec,
-                    interval_max_sec: state.interval_max_sec,
-                    idle_while_unlocking: state.idle_while_unlocking,
-                    skip_hidden: state.skip_hidden,
-                    queue: state.queue.clone(),
-                };
-                let _ = self.storage.save_timed_unlocker_settings(&settings);
+                {
+                    let mut state = self.lock_state();
+                    state
+                        .queue
+                        .retain(|queued| queued.app_id != head_game.app_id);
+                    let settings = StoredTimedUnlockerSettings {
+                        interval_min_sec: state.interval_min_sec,
+                        interval_max_sec: state.interval_max_sec,
+                        idle_while_unlocking: state.idle_while_unlocking,
+                        skip_hidden: state.skip_hidden,
+                        queue: state.queue.clone(),
+                    };
+                    let _ = self.storage.save_timed_unlocker_settings(&settings);
+                }
+                // Do not keep advertising an exhausted game while the next
+                // queue entry is fetched.
+                self.engine
+                    .set_overlay_idling_apps(OVERLAY_SOURCE, &[])
+                    .await;
                 continue;
             }
 
@@ -322,10 +334,7 @@ impl TimedUnlocker {
         if !ct.is_cancelled() {
             let mut state = self.lock_state();
             state.is_running = false;
-            state.current_app_id = None;
-            state.current_app_name = None;
-            state.next_achievement_name = None;
-            state.next_unlock_at_ms = None;
+            clear_transient_state(&mut state);
         }
     }
 
@@ -424,6 +433,13 @@ pub fn random_delay_secs(min: i32, max: i32) -> u32 {
     (u64::from(lower) + (roll % span)) as u32
 }
 
+fn clear_transient_state(state: &mut TimedUnlockerState) {
+    state.current_app_id = None;
+    state.current_app_name = None;
+    state.next_achievement_name = None;
+    state.next_unlock_at_ms = None;
+}
+
 fn record_unlock(
     state: &mut TimedUnlockerState,
     app_id: i32,
@@ -477,6 +493,7 @@ mod tests {
     use crate::services::http::HttpClient;
     use crate::services::local_steam::LocalSteam;
     use crate::storage::{Storage, StoredTimedUnlockerSettings};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     fn test_parts() -> (tempfile::TempDir, Arc<Storage>, Arc<SteamEngine>) {
@@ -507,6 +524,42 @@ mod tests {
             global_percent,
             ..AchievementItem::default()
         }
+    }
+
+    /// Guard dropped when the spawned task is aborted; it writes transient
+    /// fields to simulate a loop that raced stop() before cancellation.
+    struct WriteStaleOnDrop {
+        service: Arc<TimedUnlocker>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for WriteStaleOnDrop {
+        fn drop(&mut self) {
+            let mut state = self.service.lock_state();
+            state.is_running = false;
+            state.current_app_id = Some(730);
+            state.current_app_name = Some("Stale Game".into());
+            state.next_achievement_name = Some("Stale Achievement".into());
+            state.next_unlock_at_ms = Some(1234);
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_stale_writer(service: &Arc<TimedUnlocker>) -> (AbortOnDrop, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner = Arc::clone(service);
+        let dropped_flag = Arc::clone(&dropped);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _guard = WriteStaleOnDrop {
+                service: owner,
+                dropped: dropped_flag,
+            };
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        (AbortOnDrop::new(handle), dropped)
     }
 
     #[test]
@@ -852,6 +905,53 @@ mod tests {
     }
 
     #[test]
+    fn update_config_acquires_state_lock_before_persisting() {
+        let (_dir, storage, _engine, service) = test_service();
+        assert_eq!(storage.timed_unlocker_settings().interval_min_sec, 30);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handle = {
+            let service = Arc::clone(&service);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                service
+                    .update_config(
+                        vec![QueuedGameRef {
+                            app_id: 730,
+                            name: "Counter-Strike 2".into(),
+                        }],
+                        10,
+                        20,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+            })
+        };
+
+        // Hold the state lock: the worker must block before writing storage.
+        let guard = service.lock_state();
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let during = storage.timed_unlocker_settings();
+        assert_eq!(during.interval_min_sec, 30);
+        assert_eq!(during.interval_max_sec, 90);
+        assert!(during.queue.is_empty());
+        drop(guard);
+        handle.join().unwrap();
+
+        let stored = storage.timed_unlocker_settings();
+        assert_eq!(stored.interval_min_sec, 10);
+        assert_eq!(stored.interval_max_sec, 20);
+        assert_eq!(stored.queue.len(), 1);
+        let state = service.get_state();
+        assert_eq!(state.interval_min_sec, 10);
+        assert_eq!(state.interval_max_sec, 20);
+        assert_eq!(state.queue.len(), 1);
+    }
+
+    #[test]
     fn start_requires_active_account_with_exact_message() {
         let (_dir, _storage, _engine, service) = test_service();
         // Empty queue still reports the missing active account first.
@@ -1011,6 +1111,58 @@ mod tests {
         assert!(state.current_app_name.is_none());
         assert!(state.next_achievement_name.is_none());
         assert!(state.next_unlock_at_ms.is_none());
+        assert!(engine.get_idling_status().active_app_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_reclears_transient_state_after_racing_task_write() {
+        let (_dir, _storage, engine, service) = test_service();
+        engine.set_overlay_idling_apps("unlocker", &[730]).await;
+        {
+            let mut state = service.lock_state();
+            state.is_running = true;
+            state.current_app_id = Some(730);
+            state.current_app_name = Some("Counter-Strike 2".into());
+        }
+        let (abort, dropped) = spawn_stale_writer(&service).await;
+        {
+            *service.lock_task() = Some(abort);
+        }
+
+        let state = service.stop().await;
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!state.is_running);
+        assert!(state.current_app_id.is_none());
+        assert!(state.current_app_name.is_none());
+        assert!(state.next_achievement_name.is_none());
+        assert!(state.next_unlock_at_ms.is_none());
+        assert!(service.lock_task().is_none());
+        assert!(engine.get_idling_status().active_app_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_reclears_transient_state_after_racing_task_write() {
+        let (_dir, _storage, engine, service) = test_service();
+        engine.set_overlay_idling_apps("unlocker", &[100]).await;
+        {
+            let mut state = service.lock_state();
+            state.is_running = true;
+            state.current_app_id = Some(100);
+        }
+        let (abort, dropped) = spawn_stale_writer(&service).await;
+        {
+            *service.lock_task() = Some(abort);
+        }
+
+        service.shutdown().await;
+        let state = service.get_state();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!state.is_running);
+        assert!(state.current_app_id.is_none());
+        assert!(state.current_app_name.is_none());
+        assert!(state.next_achievement_name.is_none());
+        assert!(state.next_unlock_at_ms.is_none());
+        assert!(service.lock_task().is_none());
         assert!(engine.get_idling_status().active_app_ids.is_empty());
     }
 
