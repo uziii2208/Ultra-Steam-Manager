@@ -93,6 +93,8 @@ const RECONNECTING_MESSAGE: &str =
 const NO_ACHIEVEMENT_SCHEMA_MESSAGE: &str = "Máy chủ Steam CM không trả về schema thành tựu cho trò chơi này (hãy kiểm tra bạn đang sở hữu bản quyền game còn hiệu lực).";
 const NO_STATS_SCHEMA_MESSAGE: &str =
     "Máy chủ Steam CM không trả về schema chỉ số cho trò chơi này.";
+const SAM_OUT_OF_DATE_MESSAGE: &str =
+    "Dữ liệu thành tựu trên máy chủ Steam CM đã cũ và không thể làm mới. Vui lòng thử lại.";
 const CLAIM_APP_ID_INVALID_MESSAGE: &str = "AppID không hợp lệ.";
 const CLAIM_LOGIN_REQUIRED_MESSAGE: &str =
     "Vui lòng đăng nhập tài khoản Steam trước khi nhận game miễn phí.";
@@ -1977,6 +1979,7 @@ impl SteamEngine {
             let job = handles.client.get_next_job_id();
             let job_value = job.value();
             let rx = handles.sam_handler.wait_get(job_value, Some(game_id));
+            let mut waiter = StatsWaiterGuard::get(Arc::clone(&handles.sam_handler), job_value);
             let mut request =
                 ClientMsgProtobuf::<CMsgClientGetUserStats>::new(EMsg::ClientGetUserStats);
             request.set_source_job_id(job);
@@ -1988,21 +1991,23 @@ impl SteamEngine {
                 body.steam_id_for_user = Some(steam_id64);
             }
             if handles.client.send(&request).is_err() {
-                handles.sam_handler.cancel_get(job_value);
+                drop(waiter);
                 if attempt == 0 {
                     tokio::time::sleep(SAM_RETRY_DELAY).await;
                     continue;
                 }
                 return None;
             }
-            let Some(reply) = JobWaiter::wait_with_timeout(rx, SAM_REQUEST_TIMEOUT).await else {
-                handles.sam_handler.cancel_get(job_value);
+            let reply = JobWaiter::wait_with_timeout(rx, SAM_REQUEST_TIMEOUT).await;
+            let Some(reply) = reply else {
+                drop(waiter);
                 if attempt == 0 {
                     tokio::time::sleep(SAM_RETRY_DELAY).await;
                     continue;
                 }
                 return None;
             };
+            waiter.disarm();
             let eresult = eresult_or_fail(reply.eresult);
             if eresult == EResult::OK {
                 response = Some(reply);
@@ -2104,6 +2109,7 @@ impl SteamEngine {
         let job = handles.client.get_next_job_id();
         let job_value = job.value();
         let rx = handles.sam_handler.wait_store(job_value, Some(game_id));
+        let mut waiter = StatsWaiterGuard::store(Arc::clone(&handles.sam_handler), job_value);
 
         let mut message =
             ClientMsgProtobuf::<CMsgClientStoreUserStats2>::new(EMsg::ClientStoreUserStats2);
@@ -2126,13 +2132,16 @@ impl SteamEngine {
                 .collect();
         }
         if let Err(err) = handles.client.send(&message) {
-            handles.sam_handler.cancel_store(job_value);
+            drop(waiter);
             return Err(EngineError::Steam(err.to_string()));
         }
         match JobWaiter::wait_with_timeout(rx, STORE_STATS_TIMEOUT).await {
-            Some(response) => Ok(response),
+            Some(response) => {
+                waiter.disarm();
+                Ok(response)
+            }
             None => {
-                handles.sam_handler.cancel_store(job_value);
+                drop(waiter);
                 Err(EngineError::Timeout(
                     "Quá thời gian chờ phản hồi từ máy chủ Steam CM.".to_string(),
                 ))
@@ -2319,8 +2328,9 @@ impl SteamEngine {
                     .await?;
                 let mut result = eresult_or_fail(store_response.eresult);
                 let out_of_date = store_response.stats_out_of_date.unwrap_or(false);
+                let mut should_apply = result == EResult::OK && !out_of_date;
 
-                if result != EResult::OK || out_of_date {
+                if !should_apply {
                     let refreshed = engine
                         .try_fetch_cm_sam_data_internal(
                             &account.steam_id,
@@ -2329,9 +2339,11 @@ impl SteamEngine {
                             &prefs.language,
                         )
                         .await;
+                    let mut have_refreshed_state = false;
                     if refreshed.is_some() {
                         let refreshed_state = engine.lock_sam_cache().get(&key).cloned();
                         if let Some(refreshed_state) = refreshed_state {
+                            have_refreshed_state = true;
                             state = refreshed_state;
                             modified_blocks = compute_modified_achievement_blocks(
                                 &state.schema,
@@ -2350,25 +2362,36 @@ impl SteamEngine {
                                     )
                                     .await?;
                                 result = eresult_or_fail(store_response.eresult);
+                                should_apply = result == EResult::OK;
+                            } else {
+                                // The refreshed state already reflects the
+                                // requested change (or no blocks remain); never
+                                // overwrite it with the stale store response.
+                                should_apply = false;
                             }
                         }
                     }
+
+                    if result != EResult::OK {
+                        return Err(EngineError::Steam(format!(
+                            "Steam CM từ chối lưu thay đổi ({result:?}). Một số thành tựu có thể được bảo vệ phía máy chủ (Server-Side)."
+                        )));
+                    }
+                    if !have_refreshed_state {
+                        return Err(EngineError::Steam(SAM_OUT_OF_DATE_MESSAGE.to_string()));
+                    }
                 }
 
-                if result != EResult::OK {
-                    return Err(EngineError::Steam(format!(
-                        "Steam CM từ chối lưu thay đổi ({result:?}). Một số thành tựu có thể được bảo vệ phía máy chủ (Server-Side)."
-                    )));
+                if should_apply {
+                    update_sam_state_after_store(
+                        &mut state,
+                        store_response.crc_stats.unwrap_or(0),
+                        &HashMap::new(),
+                        &modified_blocks,
+                        now_unix_seconds(),
+                    );
+                    engine.lock_sam_cache().insert(key.clone(), state.clone());
                 }
-
-                update_sam_state_after_store(
-                    &mut state,
-                    store_response.crc_stats.unwrap_or(0),
-                    &HashMap::new(),
-                    &modified_blocks,
-                    now_unix_seconds(),
-                );
-                engine.lock_sam_cache().insert(key.clone(), state.clone());
             }
 
             if let Some(refreshed) = engine
@@ -2770,6 +2793,58 @@ impl SteamEngine {
             state.reconnect_task = Some(handle);
         } else {
             handle.abort();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StatsWaiterKind {
+    Get,
+    Store,
+}
+
+/// Cancels a pending `SamUserStatsHandler` waiter unless disarmed after a
+/// response arrives. Dropping the surrounding future (caller cancellation)
+/// must not leave a stale entry that could absorb a later response.
+struct StatsWaiterGuard {
+    handler: Arc<SamUserStatsHandler>,
+    job_id: u64,
+    kind: StatsWaiterKind,
+    armed: bool,
+}
+
+impl StatsWaiterGuard {
+    fn get(handler: Arc<SamUserStatsHandler>, job_id: u64) -> Self {
+        Self {
+            handler,
+            job_id,
+            kind: StatsWaiterKind::Get,
+            armed: true,
+        }
+    }
+
+    fn store(handler: Arc<SamUserStatsHandler>, job_id: u64) -> Self {
+        Self {
+            handler,
+            job_id,
+            kind: StatsWaiterKind::Store,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StatsWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.kind {
+            StatsWaiterKind::Get => self.handler.cancel_get(self.job_id),
+            StatsWaiterKind::Store => self.handler.cancel_store(self.job_id),
         }
     }
 }
@@ -3749,5 +3824,43 @@ mod tests {
     async fn broadcast_games_played_without_session_is_noop() {
         let (_dir, engine) = test_engine();
         engine.broadcast_games_played(&[730], true);
+    }
+
+    #[test]
+    fn waiter_guard_cancels_pending_waiter_on_drop_unless_disarmed() {
+        let handler = Arc::new(SamUserStatsHandler::new());
+
+        let _rx_get = handler.wait_get(7, Some(730));
+        assert_eq!(handler.pending_get_count(), 1);
+        {
+            let _guard = StatsWaiterGuard::get(Arc::clone(&handler), 7);
+        }
+        assert_eq!(handler.pending_get_count(), 0);
+
+        let _rx_get = handler.wait_get(8, Some(731));
+        {
+            let mut guard = StatsWaiterGuard::get(Arc::clone(&handler), 8);
+            guard.disarm();
+        }
+        assert_eq!(handler.pending_get_count(), 1);
+        handler.cancel_get(8);
+        assert_eq!(handler.pending_get_count(), 0);
+
+        let _rx_store = handler.wait_store(9, Some(730));
+        assert_eq!(handler.pending_store_count(), 1);
+        {
+            let mut guard = StatsWaiterGuard::store(Arc::clone(&handler), 9);
+            guard.disarm();
+        }
+        assert_eq!(handler.pending_store_count(), 1);
+        handler.cancel_store(9);
+        assert_eq!(handler.pending_store_count(), 0);
+
+        let _rx_store = handler.wait_store(10, Some(731));
+        assert_eq!(handler.pending_store_count(), 1);
+        {
+            let _guard = StatsWaiterGuard::store(Arc::clone(&handler), 10);
+        }
+        assert_eq!(handler.pending_store_count(), 0);
     }
 }

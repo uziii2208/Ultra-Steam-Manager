@@ -61,6 +61,16 @@ impl SamUserStatsHandler {
     pub fn cancel_store(&self, job_id: u64) {
         self.store.cancel(job_id);
     }
+
+    #[cfg(test)]
+    pub(crate) fn pending_get_count(&self) -> usize {
+        self.get.pending_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_store_count(&self) -> usize {
+        self.store.pending_len()
+    }
 }
 
 impl Default for SamUserStatsHandler {
