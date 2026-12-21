@@ -95,6 +95,27 @@ fn cleaned(value: &Option<String>) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Converts a local artwork file path into the absolute path string stored in
+/// [`CachedArtworkEntry`] fields when the local librarycache tier resolves art.
+fn local_path_to_string(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    absolute.to_string_lossy().into_owned()
+}
+
+fn local_artwork_outcome(local_paths: &LocalArtworkPaths) -> ProbeOutcome {
+    ProbeOutcome {
+        cover_url: local_paths.cover.as_deref().map(local_path_to_string),
+        header_url: local_paths.header.as_deref().map(local_path_to_string),
+        hero_url: local_paths.hero.as_deref().map(local_path_to_string),
+    }
+}
+
 fn unix_now_sec() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -441,12 +462,39 @@ async fn probe_fallback_data(
     http: &HttpClient,
     app_id: i32,
     snapshot: &CachedArtworkEntry,
+    local_paths: &LocalArtworkPaths,
 ) -> ProbeOutcome {
-    if app_id <= 0 || (has_text(&snapshot.cover_url) && has_text(&snapshot.header_url)) {
+    let mut cover = cleaned(&snapshot.cover_url);
+    let mut header = cleaned(&snapshot.header_url);
+    let mut hero = cleaned(&snapshot.hero_url);
+
+    if app_id <= 0 {
         return ProbeOutcome {
-            cover_url: cleaned(&snapshot.cover_url),
-            header_url: cleaned(&snapshot.header_url),
-            hero_url: cleaned(&snapshot.hero_url),
+            cover_url: cover,
+            header_url: header,
+            hero_url: hero,
+        };
+    }
+
+    // Local librarycache is checked before any CDN HEAD probe. The stored
+    // values are absolute local file paths (documented in the cache format);
+    // `resolve()` still returns `ArtResolved::LocalFile` for local artwork.
+    let local = local_artwork_outcome(local_paths);
+    if cover.is_none() {
+        cover = local.cover_url;
+    }
+    if header.is_none() {
+        header = local.header_url;
+    }
+    if hero.is_none() {
+        hero = local.hero_url;
+    }
+
+    if has_text(&cover) && has_text(&header) {
+        return ProbeOutcome {
+            cover_url: cover,
+            header_url: header,
+            hero_url: hero,
         };
     }
 
@@ -455,19 +503,17 @@ async fn probe_fallback_data(
     let main_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/capsule_616x353.jpg");
     let hero_url = format!("{STORE_ASSETS_BASE}steam/apps/{app_id}/library_hero.jpg");
 
+    let need_cover = cover.is_none();
+    let need_header = header.is_none();
     let (cover_ok, header_ok) = tokio::join!(
-        http.head_ok(&cover_url, PROBE_TIMEOUT),
-        http.head_ok(&header_url, PROBE_TIMEOUT),
+        async { need_cover && http.head_ok(&cover_url, PROBE_TIMEOUT).await },
+        async { need_header && http.head_ok(&header_url, PROBE_TIMEOUT).await },
     );
-    let main_ok = if !header_ok {
+    let main_ok = if need_header && !header_ok {
         http.head_ok(&main_url, PROBE_TIMEOUT).await
     } else {
         false
     };
-
-    let mut cover = cleaned(&snapshot.cover_url);
-    let mut header = cleaned(&snapshot.header_url);
-    let mut hero = cleaned(&snapshot.hero_url);
 
     if cover_ok && cover.is_none() {
         cover = Some(cover_url);
@@ -486,6 +532,9 @@ async fn probe_fallback_data(
         if cover.is_none() {
             cover = Some(main_url);
         }
+    }
+    if cover.is_none() {
+        cover = header.clone();
     }
 
     if hero.is_none() && (cover.is_some() || header.is_some()) {
@@ -563,6 +612,25 @@ impl ArtworkResolver {
         }
 
         let now_sec = unix_now_sec();
+        let mut dirty = false;
+
+        // Seed missing entries from local librarycache before any network
+        // lookup (PICS/StoreBrowse and CDN probes are lower priority).
+        for game in games.iter() {
+            if game.app_id <= 0 {
+                continue;
+            }
+            let needs_local = self
+                .cache_lookup(game.app_id)
+                .is_none_or(|hit| !has_text(&hit.cover_url) && !has_text(&hit.header_url));
+            if needs_local {
+                let local_paths = self.local_paths_for(game.app_id);
+                if self.apply_local_artwork(game.app_id, &local_paths) {
+                    dirty = true;
+                }
+            }
+        }
+
         let mut needs_lookup = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for game in games.iter() {
@@ -579,7 +647,6 @@ impl ArtworkResolver {
             }
         }
 
-        let mut dirty = false;
         if !needs_lookup.is_empty() {
             let chunks: Vec<Vec<i32>> = needs_lookup
                 .chunks(STORE_BROWSE_CHUNK_SIZE)
@@ -783,16 +850,12 @@ impl ArtworkResolver {
         }
     }
 
-    fn try_find_local_library_cache_file(
-        &self,
-        app_id: i32,
-        normalized_kind: &str,
-    ) -> Option<PathBuf> {
+    fn local_paths_for(&self, app_id: i32) -> LocalArtworkPaths {
         {
             let local_paths = lock(&self.local_paths);
             if let Some((paths, checked_at)) = local_paths.get(&app_id) {
                 if checked_at.elapsed() < LOCAL_PATHS_TTL {
-                    return pick_local_kind_path(paths, normalized_kind).cloned();
+                    return paths.clone();
                 }
             }
         }
@@ -806,9 +869,42 @@ impl ArtworkResolver {
             Some(dir) => local_artwork_paths(&dir, app_id),
             None => LocalArtworkPaths::default(),
         };
-        let result = pick_local_kind_path(&paths, normalized_kind).cloned();
-        lock(&self.local_paths).insert(app_id, (paths, Instant::now()));
-        result
+        lock(&self.local_paths).insert(app_id, (paths.clone(), Instant::now()));
+        paths
+    }
+
+    fn try_find_local_library_cache_file(
+        &self,
+        app_id: i32,
+        normalized_kind: &str,
+    ) -> Option<PathBuf> {
+        let paths = self.local_paths_for(app_id);
+        pick_local_kind_path(&paths, normalized_kind).cloned()
+    }
+
+    fn apply_local_artwork(&self, app_id: i32, local_paths: &LocalArtworkPaths) -> bool {
+        if local_paths.cover.is_none() && local_paths.header.is_none() && local_paths.hero.is_none()
+        {
+            return false;
+        }
+        let local = local_artwork_outcome(local_paths);
+        let now = unix_now_sec();
+        let mut cache = lock(&self.cache);
+        let entry = cache.entry(app_id).or_default();
+        if !has_text(&entry.cover_url) {
+            entry.cover_url = local.cover_url;
+        }
+        if !has_text(&entry.header_url) {
+            entry.header_url = local.header_url;
+        }
+        if !has_text(&entry.hero_url) {
+            entry.hero_url = local.hero_url;
+        }
+        let resolved = has_text(&entry.cover_url) || has_text(&entry.header_url);
+        if resolved {
+            entry.checked_at_unix_sec = now;
+        }
+        resolved
     }
 
     async fn fetch_store_browse_chunk(&self, app_ids: &[i32]) {
@@ -864,34 +960,47 @@ impl ArtworkResolver {
             return;
         }
         let snapshot = self.cache_lookup(app_id).unwrap_or_default();
-        let outcome = probe_fallback_data(&self.http, app_id, &snapshot).await;
+        let local_paths = self.local_paths_for(app_id);
+        let outcome = probe_fallback_data(&self.http, app_id, &snapshot, &local_paths).await;
         self.apply_probe_outcome(app_id, outcome);
     }
 
     async fn probe_unresolved_bounded(&self, app_ids: &[i32]) {
-        let snapshots: Vec<(i32, CachedArtworkEntry)> = app_ids
+        let snapshots: Vec<(i32, CachedArtworkEntry, LocalArtworkPaths)> = app_ids
             .iter()
-            .map(|app_id| (*app_id, self.cache_lookup(*app_id).unwrap_or_default()))
+            .map(|app_id| {
+                (
+                    *app_id,
+                    self.cache_lookup(*app_id).unwrap_or_default(),
+                    self.local_paths_for(*app_id),
+                )
+            })
             .collect();
         let mut join_set = tokio::task::JoinSet::new();
         let mut iter = snapshots.into_iter();
         for _ in 0..MAX_CONCURRENCY {
-            let Some((app_id, snapshot)) = iter.next() else {
+            let Some((app_id, snapshot, local_paths)) = iter.next() else {
                 break;
             };
             let http = self.http.clone();
-            join_set.spawn(
-                async move { (app_id, probe_fallback_data(&http, app_id, &snapshot).await) },
-            );
+            join_set.spawn(async move {
+                (
+                    app_id,
+                    probe_fallback_data(&http, app_id, &snapshot, &local_paths).await,
+                )
+            });
         }
         while let Some(result) = join_set.join_next().await {
             if let Ok((app_id, outcome)) = result {
                 self.apply_probe_outcome(app_id, outcome);
             }
-            if let Some((app_id, snapshot)) = iter.next() {
+            if let Some((app_id, snapshot, local_paths)) = iter.next() {
                 let http = self.http.clone();
                 join_set.spawn(async move {
-                    (app_id, probe_fallback_data(&http, app_id, &snapshot).await)
+                    (
+                        app_id,
+                        probe_fallback_data(&http, app_id, &snapshot, &local_paths).await,
+                    )
                 });
             }
         }
@@ -1508,6 +1617,68 @@ mod tests {
         assert_eq!(got_banner, Some(ArtResolved::LocalFile(header.clone())));
         assert_eq!(got_header, Some(ArtResolved::LocalFile(header)));
         assert_eq!(got_hero, Some(ArtResolved::LocalFile(hero)));
+    }
+
+    #[tokio::test]
+    async fn probe_fallback_data_prefers_local_librarycache_without_network() {
+        let http = HttpClient::new();
+        let snapshot = CachedArtworkEntry::default();
+        let local_paths = LocalArtworkPaths {
+            cover: Some(PathBuf::from("/tmp/usm-local-cover.jpg")),
+            header: Some(PathBuf::from("/tmp/usm-local-header.jpg")),
+            hero: Some(PathBuf::from("/tmp/usm-local-hero.jpg")),
+        };
+        let started = std::time::Instant::now();
+        let outcome = probe_fallback_data(&http, 730, &snapshot, &local_paths).await;
+        assert_eq!(
+            outcome.cover_url.as_deref(),
+            Some("/tmp/usm-local-cover.jpg")
+        );
+        assert_eq!(
+            outcome.header_url.as_deref(),
+            Some("/tmp/usm-local-header.jpg")
+        );
+        assert_eq!(outcome.hero_url.as_deref(), Some("/tmp/usm-local-hero.jpg"));
+        // Local artwork must short-circuit before any CDN HEAD probe.
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn enrich_games_seeds_local_librarycache_paths_without_cdn_probes() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let steam = tmp.path().join("steam");
+        let app_dir = steam.join("appcache/librarycache/730");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let cover = app_dir.join("library_600x900.jpg");
+        let header = app_dir.join("header.jpg");
+        let hero = app_dir.join("library_hero.jpg");
+        for path in [&cover, &header, &hero] {
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        let previous = std::env::var("USM_STEAM_PATH").ok();
+        std::env::set_var("USM_STEAM_PATH", &steam);
+        let resolver = new_resolver(&tmp);
+        let mut games = vec![game(730, "Local Only")];
+        resolver.enrich_games(&mut games).await;
+        match previous {
+            Some(value) => std::env::set_var("USM_STEAM_PATH", value),
+            None => std::env::remove_var("USM_STEAM_PATH"),
+        }
+
+        let cover_path = local_path_to_string(&cover);
+        let header_path = local_path_to_string(&header);
+        let hero_path = local_path_to_string(&hero);
+        assert_eq!(games[0].cover_url.as_deref(), Some(cover_path.as_str()));
+        assert_eq!(games[0].header_url.as_deref(), Some(header_path.as_str()));
+        assert_eq!(games[0].hero_url.as_deref(), Some(hero_path.as_str()));
+
+        let entry = resolver.try_get_cached(730).unwrap();
+        assert_eq!(entry.cover_url.as_deref(), Some(cover_path.as_str()));
+        assert_eq!(entry.header_url.as_deref(), Some(header_path.as_str()));
+        assert_eq!(entry.hero_url.as_deref(), Some(hero_path.as_str()));
+        assert!(entry.checked_at_unix_sec > 0);
     }
 
     #[tokio::test]

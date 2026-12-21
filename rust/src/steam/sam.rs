@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -164,14 +165,54 @@ pub fn parse_global_percentages(json: &Value) -> HashMap<String, f64> {
     percents
 }
 
-pub async fn fetch_global_percentages(http: &HttpClient, app_id: i32) -> HashMap<String, f64> {
-    let url = format!(
-        "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={app_id}"
-    );
-    match http.get_json(&url, GLOBAL_PERCENT_TIMEOUT).await {
-        Ok(json) => parse_global_percentages(&json),
-        Err(_) => HashMap::new(),
+type GlobalPercentCache = HashMap<i32, HashMap<String, f64>>;
+
+fn global_percent_cache() -> &'static Mutex<GlobalPercentCache> {
+    static CACHE: OnceLock<Mutex<GlobalPercentCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the cached non-empty global percentage map for `app_id` without
+/// issuing an HTTP request. Empty responses are never cached (matching the
+/// C# `SamSchemaParser` behavior).
+async fn fetch_global_percentages_with_cache<F, Fut>(
+    app_id: i32,
+    cache: &Mutex<GlobalPercentCache>,
+    fetch_remote: F,
+) -> HashMap<String, f64>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = HashMap<String, f64>>,
+{
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&app_id)
+        .cloned()
+    {
+        return cached;
     }
+    let percents = fetch_remote().await;
+    if !percents.is_empty() {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(app_id, percents.clone());
+    }
+    percents
+}
+
+pub async fn fetch_global_percentages(http: &HttpClient, app_id: i32) -> HashMap<String, f64> {
+    fetch_global_percentages_with_cache(app_id, global_percent_cache(), || async {
+        let url = format!(
+            "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={app_id}"
+        );
+        match http.get_json(&url, GLOBAL_PERCENT_TIMEOUT).await {
+            Ok(json) => parse_global_percentages(&json),
+            Err(_) => HashMap::new(),
+        }
+    })
+    .await
 }
 
 fn round_scaled(value: f64, scale: f64) -> f64 {
@@ -189,7 +230,7 @@ fn round_scaled(value: f64, scale: f64) -> f64 {
     }
 }
 
-fn round_two(value: f64) -> f64 {
+pub(crate) fn round_two(value: f64) -> f64 {
     round_scaled(value, 100.0)
 }
 
@@ -852,6 +893,57 @@ mod tests {
         }))
         .is_empty());
         assert!(parse_global_percentages(&json!(null)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn global_percentages_cache_hit_skips_fetch_and_miss_caches_nonempty() {
+        let cache: Mutex<GlobalPercentCache> = Mutex::new(HashMap::new());
+        let mut seeded = HashMap::new();
+        seeded.insert("ACH_A".to_string(), 12.5);
+
+        let fetched =
+            fetch_global_percentages_with_cache(730, &cache, || async { seeded.clone() }).await;
+        assert_eq!(fetched.get("ACH_A"), Some(&12.5));
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&730),
+            Some(&fetched)
+        );
+
+        // A cached app must return without invoking the remote fetch closure.
+        let cached = fetch_global_percentages_with_cache(730, &cache, || async {
+            panic!("cached global percentages must not perform an HTTP fetch")
+        })
+        .await;
+        assert_eq!(cached, fetched);
+    }
+
+    #[tokio::test]
+    async fn global_percentages_cache_does_not_cache_empty_maps() {
+        let cache: Mutex<GlobalPercentCache> = Mutex::new(HashMap::new());
+        let empty =
+            fetch_global_percentages_with_cache(731, &cache, || async { HashMap::new() }).await;
+        assert!(empty.is_empty());
+        assert!(cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&731)
+            .is_none());
+
+        let mut later = HashMap::new();
+        later.insert("ACH_B".to_string(), 25.0);
+        let fetched =
+            fetch_global_percentages_with_cache(731, &cache, || async { later.clone() }).await;
+        assert_eq!(fetched.get("ACH_B"), Some(&25.0));
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&731),
+            Some(&fetched)
+        );
     }
 
     #[test]

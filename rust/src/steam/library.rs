@@ -11,13 +11,25 @@ use crate::models::GameItem;
 /// Steam system app ids that are never shown in the game library.
 const EXCLUDED_APP_IDS: [i32; 2] = [228980, 250820];
 
+/// Returns `true` for non-positive app ids and Steam system/tool app ids that
+/// must never appear in the game library (regardless of which source supplied
+/// them: local manifests, Unified Player, Web API, Community, or PICS).
+pub fn is_excluded_app_id(id: i32) -> bool {
+    id <= 0 || EXCLUDED_APP_IDS.contains(&id)
+}
+
+/// Removes excluded/system app ids from a merged library list.
+pub fn retain_library_games(games: &mut Vec<GameItem>) {
+    games.retain(|game| !is_excluded_app_id(game.app_id));
+}
+
 /// Maps a `Player.GetOwnedGames` response into library entries, skipping
 /// invalid/system app ids. Blank names fall back to `App {id}`.
 pub fn map_owned_games_response(resp: &CPlayerGetOwnedGamesResponse) -> Vec<GameItem> {
     let mut games = Vec::new();
     for game in &resp.games {
         let app_id = game.appid.unwrap_or(0);
-        if app_id <= 0 || EXCLUDED_APP_IDS.contains(&app_id) {
+        if is_excluded_app_id(app_id) {
             continue;
         }
         let name = match game.name.as_deref() {
@@ -58,7 +70,9 @@ pub fn parse_pics_package_appids(kv: &KeyValue) -> Vec<u32> {
 /// Parses a PICS app `common` node into a `GameItem` when it is a named
 /// `game` product.
 pub fn parse_pics_app_common(app_id: u32, common: &KeyValue) -> Option<GameItem> {
-    let app_id = i32::try_from(app_id).ok().filter(|id| *id > 0)?;
+    let app_id = i32::try_from(app_id)
+        .ok()
+        .filter(|id| !is_excluded_app_id(*id))?;
     if common == KeyValue::invalid() {
         return None;
     }
@@ -245,6 +259,53 @@ mod tests {
         assert_eq!(game.name, "Portal 2");
         assert_eq!(game.playtime_minutes, 0);
         assert_eq!(game.last_played_unix, 0);
+    }
+
+    #[test]
+    fn excluded_app_id_helper_covers_non_positive_and_system_apps() {
+        assert!(is_excluded_app_id(0));
+        assert!(is_excluded_app_id(-1));
+        assert!(is_excluded_app_id(228980));
+        assert!(is_excluded_app_id(250820));
+        assert!(!is_excluded_app_id(1));
+        assert!(!is_excluded_app_id(730));
+        assert!(!is_excluded_app_id(620));
+    }
+
+    #[test]
+    fn retain_library_games_filters_final_merged_entries() {
+        let mut merged = vec![
+            game(730, "Counter-Strike 2", 10),
+            game(228980, "Steamworks Common Redistributables", 0),
+            game(250820, "SteamVR", 0),
+            game(0, "Zero", 0),
+            game(-4, "Negative", 0),
+            game(440, "Team Fortress 2", 5),
+        ];
+        retain_library_games(&mut merged);
+        let ids: Vec<i32> = merged.iter().map(|g| g.app_id).collect();
+        assert_eq!(ids, vec![730, 440]);
+
+        let mut empty = Vec::new();
+        retain_library_games(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn parses_pics_app_product_rejects_excluded_system_and_invalid_ids() {
+        let mut common = KeyValue::with_name("common");
+        common.set("type", key_value("type", "game"));
+        common.set("name", key_value("name", "System App"));
+        let mut kv = KeyValue::with_name("appinfo");
+        kv.set("common", common);
+
+        assert!(parse_pics_app_common(228980, kv.get("common")).is_none());
+        assert!(parse_pics_app_common(250820, kv.get("common")).is_none());
+        assert!(parse_pics_app_product(228980, &kv).is_none());
+        assert!(parse_pics_app_product(250820, &kv).is_none());
+        assert!(parse_pics_app_common(0, kv.get("common")).is_none());
+        assert!(parse_pics_app_common(u32::MAX, kv.get("common")).is_none());
+        assert!(parse_pics_app_common(730, kv.get("common")).is_some());
     }
 
     #[test]

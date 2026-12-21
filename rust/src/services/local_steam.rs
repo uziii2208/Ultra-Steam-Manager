@@ -16,6 +16,8 @@ use serde_json::Value;
 use crate::models::{AchievementItem, GameItem, GameSamData, LocalSteamAccountCandidate, StatItem};
 use crate::services::http::HttpClient;
 use crate::services::vdf::{parse_file, VdfNode};
+use crate::steam::library::is_excluded_app_id;
+use crate::steam::sam::{fetch_global_percentages, round_two};
 use crate::steam::schema::{parse_schema_file, read_local_user_stats_file, ParsedSamSchema};
 
 /// Smallest valid individual SteamID64 (`76561197960265728`).
@@ -24,10 +26,6 @@ const INSTALL_PATH_CACHE_TTL: Duration = Duration::from_secs(30);
 const RUNNING_CACHE_TTL: Duration = Duration::from_secs(6);
 const PROFILE_XML_TIMEOUT: Duration = Duration::from_secs(4);
 const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Tool/runtime app ids excluded from library listings (Steamworks Common
-/// Redistributables and SteamVR).
-const EXCLUDED_APP_IDS: [i32; 2] = [228980, 250820];
 
 /// Home-relative Steam install directories, checked in order.
 const HOME_STEAM_CANDIDATES: [&str; 5] = [
@@ -250,10 +248,6 @@ pub struct LocalSamRaw {
     pub schema: ParsedSamSchema,
     pub stat_values: HashMap<u32, u32>,
     pub unlock_times: HashMap<(u32, u8), i64>,
-}
-
-fn is_excluded_app_id(app_id: i32) -> bool {
-    EXCLUDED_APP_IDS.contains(&app_id)
 }
 
 fn normalize_library_path(raw: &str) -> PathBuf {
@@ -484,7 +478,7 @@ fn game_item_from_webapi_json(item: &Value) -> Option<GameItem> {
         .get("appid")?
         .as_i64()
         .and_then(|value| i32::try_from(value).ok())?;
-    if app_id <= 0 {
+    if is_excluded_app_id(app_id) {
         return None;
     }
     let name = match item.get("name").and_then(Value::as_str) {
@@ -552,7 +546,7 @@ fn append_xml_game_text(
 
 fn finish_xml_game(app_id_raw: &str, name_raw: &str, hours_raw: &str) -> Option<GameItem> {
     let app_id = app_id_raw.trim().parse::<i32>().ok()?;
-    if app_id <= 0 {
+    if is_excluded_app_id(app_id) {
         return None;
     }
     let name = name_raw.trim();
@@ -755,10 +749,6 @@ pub fn parse_community_games_html_json(html: &str) -> Vec<GameItem> {
         .collect()
 }
 
-fn round_two_decimals(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
-
 fn lookup_percent_ignore_case(percents: &HashMap<String, f64>, id: &str) -> Option<f64> {
     if let Some(value) = percents.get(id) {
         return Some(*value);
@@ -767,40 +757,6 @@ fn lookup_percent_ignore_case(percents: &HashMap<String, f64>, id: &str) -> Opti
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(id))
         .map(|(_, value)| *value)
-}
-
-fn parse_global_percentages_json(json: &Value) -> HashMap<String, f64> {
-    let mut percents = HashMap::new();
-    let Some(achievements) = json
-        .get("achievementpercentages")
-        .and_then(|root| root.get("achievements"))
-        .and_then(Value::as_array)
-    else {
-        return percents;
-    };
-    for item in achievements {
-        let Some(name) = item.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if name.trim().is_empty() {
-            continue;
-        }
-        let Some(percent) = item.get("percent").and_then(|percent| {
-            if let Some(value) = percent.as_f64() {
-                Some(value)
-            } else {
-                percent
-                    .as_str()
-                    .and_then(|raw| raw.trim().parse::<f64>().ok())
-            }
-        }) else {
-            continue;
-        };
-        if percent.is_finite() {
-            percents.insert(name.to_string(), percent);
-        }
-    }
-    percents
 }
 
 /// Parses the three Steam Web API SAM payloads into `GameSamData`, mirroring
@@ -870,8 +826,7 @@ pub fn parse_webapi_sam(
                     Some((true, timestamp)) => (true, timestamp),
                     _ => (false, 0),
                 };
-                let global_percent =
-                    lookup_percent_ignore_case(global_percents, id).map(round_two_decimals);
+                let global_percent = lookup_percent_ignore_case(global_percents, id).map(round_two);
 
                 achievements.push(AchievementItem {
                     id: id.to_string(),
@@ -1190,20 +1145,7 @@ impl LocalSteam {
             None => Value::Null,
         };
 
-        let percents = match build_url(
-            "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/",
-            &[("gameid", &app_id_str)],
-        ) {
-            Some(global_url) => match self
-                .http
-                .get_json(&global_url, REMOTE_FETCH_TIMEOUT)
-                .await
-            {
-                Ok(json) => parse_global_percentages_json(&json),
-                Err(_) => HashMap::new(),
-            },
-            None => HashMap::new(),
-        };
+        let percents = fetch_global_percentages(&self.http, app_id).await;
 
         parse_webapi_sam(&schema_json, &player_json, &percents, app_id, fallback_name)
     }
@@ -1737,6 +1679,8 @@ mod tests {
                 "games": [
                     {"appid": 730, "name": "CS2", "playtime_forever": 120, "rtime_last_played": 1700},
                     {"appid": 10, "playtime_forever": 0},
+                    {"appid": 228980, "name": "Steamworks Common Redistributables"},
+                    {"appid": 250820, "name": "SteamVR"},
                     {"appid": 0, "name": "zero"},
                     {"appid": -5, "name": "negative"},
                     {"appid": "bad", "name": "string id"}
@@ -1775,6 +1719,14 @@ mod tests {
       <appID>620</appID>
       <name>Portal 2</name>
       <hoursOnRecord>2.01</hoursOnRecord>
+    </game>
+    <game>
+      <appID>228980</appID>
+      <name>Steamworks Common Redistributables</name>
+    </game>
+    <game>
+      <appID>250820</appID>
+      <name>SteamVR</name>
     </game>
     <game>
       <appID>0</appID>
@@ -1937,6 +1889,26 @@ mod tests {
             ""
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_webapi_sam_rounds_global_percent_ties_to_even() {
+        let schema = serde_json::json!({
+            "game": {
+                "availableGameStats": {
+                    "achievements": [
+                        {"name": "MID_DOWN", "displayName": "Mid Down"},
+                        {"name": "MID_UP", "displayName": "Mid Up"}
+                    ]
+                }
+            }
+        });
+        let mut percents = HashMap::new();
+        percents.insert("mid_down".to_string(), 50.125);
+        percents.insert("MID_UP".to_string(), 50.375);
+        let sam = parse_webapi_sam(&schema, &serde_json::Value::Null, &percents, 730, "").unwrap();
+        assert_eq!(sam.achievements[0].global_percent, Some(50.12));
+        assert_eq!(sam.achievements[1].global_percent, Some(50.38));
     }
 
     #[test]

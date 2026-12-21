@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use steamkit::base::client_msg::{ClientMsgProtobuf, IClientMsg};
@@ -55,8 +55,8 @@ use super::credentials::GuardSession;
 use super::idling::{IdlingController, MAX_STEAM_CONCURRENT_SLOTS};
 use super::job_wait::JobWaiter;
 use super::library::{
-    map_owned_games_response, merge_game_item, parse_pics_app_common, parse_pics_package_appids,
-    should_replace_cached_games, sort_games,
+    is_excluded_app_id, map_owned_games_response, merge_game_item, parse_pics_app_common,
+    parse_pics_package_appids, retain_library_games, should_replace_cached_games, sort_games,
 };
 use super::sam::{
     compose_sam_data, compute_modified_achievement_blocks, encode_stat_value,
@@ -103,7 +103,8 @@ const NO_STATS_SCHEMA_MESSAGE: &str =
     "Máy chủ Steam CM không trả về schema chỉ số cho trò chơi này.";
 const SAM_OUT_OF_DATE_MESSAGE: &str =
     "Dữ liệu thành tựu trên máy chủ Steam CM đã cũ và không thể làm mới. Vui lòng thử lại.";
-const CLAIM_APP_ID_INVALID_MESSAGE: &str = "AppID không hợp lệ.";
+const APP_ID_INVALID_MESSAGE: &str = "AppID không hợp lệ.";
+const CLAIM_APP_ID_INVALID_MESSAGE: &str = APP_ID_INVALID_MESSAGE;
 const CLAIM_LOGIN_REQUIRED_MESSAGE: &str =
     "Vui lòng đăng nhập tài khoản Steam trước khi nhận game miễn phí.";
 const CLAIM_CM_REQUIRED_MESSAGE: &str =
@@ -1573,7 +1574,13 @@ impl SteamEngine {
             }
         };
         match commit_result {
-            Ok(saved) => Ok(saved),
+            Ok(saved) => {
+                // ClientGamesPlayed is broadcast immediately after logon so a
+                // reconnect resumes the current idling batch and a custom
+                // status is applied even when no games are idling.
+                self.broadcast_current_idling_batch(false);
+                Ok(saved)
+            }
             Err(err) => {
                 // Teardown happens outside the state lock.
                 self.teardown_session().await;
@@ -1777,7 +1784,7 @@ impl SteamEngine {
     }
 
     pub fn update_presence(
-        &self,
+        self: &Arc<Self>,
         persona_state: &str,
         custom_status: Option<&str>,
     ) -> Result<AccountProfile, EngineError> {
@@ -1807,6 +1814,11 @@ impl SteamEngine {
             friends
                 .set_persona_state(map_persona_state(&saved.persona_state))
                 .map_err(|err| EngineError::Steam(err.to_string()))?;
+        }
+        if self.is_cm_logged_on() {
+            // Re-broadcast so a custom-status shortcut is pushed when no games
+            // are idling, and the current idling batch keeps its status.
+            self.broadcast_current_idling_batch(false);
         }
         Ok(saved)
     }
@@ -1981,6 +1993,14 @@ impl SteamEngine {
         self.lock_idling().current_batch().0
     }
 
+    /// Broadcasts the current idling rotation batch (empty batch sends the
+    /// custom-status shortcut if one is set). The batch is cloned out of the
+    /// idling lock before broadcasting.
+    fn broadcast_current_idling_batch(self: &Arc<Self>, claim_session_if_blocked: bool) {
+        let batch = self.current_idling_batch();
+        self.broadcast_games_played(&batch, claim_session_if_blocked);
+    }
+
     /// Sends `ClientGamesPlayed` for the given apps (capped at 32), optionally
     /// kicking a stale playing-session lock and ensuring free licenses.
     pub(crate) fn broadcast_games_played(
@@ -2055,7 +2075,6 @@ impl SteamEngine {
 
         let engine = Arc::clone(self);
         let steam_apps = Arc::clone(&handles.steam_apps);
-        let batch: Vec<i32> = batch_apps.to_vec();
         runtime.spawn(async move {
             let result = tokio::time::timeout(
                 BATCH_FREE_LICENSE_TIMEOUT,
@@ -2070,8 +2089,12 @@ impl SteamEngine {
                             licensed.insert(*granted as i32);
                         }
                     }
-                    if !engine.temp_game_session_active.load(Ordering::SeqCst) {
-                        engine.broadcast_games_played(&batch, false);
+                    let rebroadcast = free_license_rebroadcast_batch(
+                        engine.temp_game_session_active.load(Ordering::SeqCst),
+                        || engine.current_idling_batch(),
+                    );
+                    if let Some(current_batch) = rebroadcast {
+                        engine.broadcast_games_played(&current_batch, false);
                     }
                 }
             }
@@ -2166,7 +2189,15 @@ impl SteamEngine {
         let game_id = GameID::from_app_id(app_id).to_u64();
 
         let mut response = None;
+        // Retry only when Steam replies with a non-OK EResult; send errors and
+        // timeouts end the attempt, and the total wait is bounded by a single
+        // SAM_REQUEST_TIMEOUT deadline.
+        let deadline = Instant::now() + SAM_REQUEST_TIMEOUT;
         for attempt in 0..2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let job = handles.client.get_next_job_id();
             let job_value = job.value();
             let rx = handles.sam_handler.wait_get(job_value, Some(game_id));
@@ -2183,19 +2214,11 @@ impl SteamEngine {
             }
             if handles.client.send(&request).is_err() {
                 drop(waiter);
-                if attempt == 0 {
-                    tokio::time::sleep(SAM_RETRY_DELAY).await;
-                    continue;
-                }
                 return None;
             }
-            let reply = JobWaiter::wait_with_timeout(rx, SAM_REQUEST_TIMEOUT).await;
+            let reply = JobWaiter::wait_with_timeout(rx, remaining).await;
             let Some(reply) = reply else {
                 drop(waiter);
-                if attempt == 0 {
-                    tokio::time::sleep(SAM_RETRY_DELAY).await;
-                    continue;
-                }
                 return None;
             };
             waiter.disarm();
@@ -2205,7 +2228,11 @@ impl SteamEngine {
                 break;
             }
             if attempt == 0 {
-                tokio::time::sleep(SAM_RETRY_DELAY).await;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(SAM_RETRY_DELAY.min(remaining)).await;
             }
         }
         let response = response?;
@@ -2216,9 +2243,14 @@ impl SteamEngine {
 
         let mut schema = None;
         if let Some(schema_bytes) = response.schema.as_ref().filter(|bytes| !bytes.is_empty()) {
-            schema = parse_schema(schema_bytes, app_id, language).ok();
-            if std::fs::create_dir_all(&schema_cache_dir).is_ok() {
-                let _ = std::fs::write(&cached_schema_path, schema_bytes);
+            if let Ok(parsed) = parse_schema(schema_bytes, app_id, language) {
+                schema = Some(parsed);
+                // Only overwrite the on-disk cache with bytes that parsed
+                // successfully; malformed payloads must not clobber a valid
+                // cached schema.
+                if std::fs::create_dir_all(&schema_cache_dir).is_ok() {
+                    let _ = std::fs::write(&cached_schema_path, schema_bytes);
+                }
             }
         }
         if schema.is_none() {
@@ -2371,6 +2403,9 @@ impl SteamEngine {
     }
 
     pub async fn get_sam_data(self: &Arc<Self>, app_id: i32) -> Result<GameSamData, EngineError> {
+        if app_id <= 0 {
+            return Err(EngineError::Local(APP_ID_INVALID_MESSAGE.to_string()));
+        }
         let mut account = self.active_account().ok_or(EngineError::NotLoggedIn)?;
         let prefs = self.storage.get_preferences();
         let fallback_name = self.get_known_game_name(app_id);
@@ -2458,6 +2493,9 @@ impl SteamEngine {
         unlock_ids: &[String],
         lock_ids: &[String],
     ) -> Result<GameSamData, EngineError> {
+        if app_id <= 0 {
+            return Err(EngineError::Local(APP_ID_INVALID_MESSAGE.to_string()));
+        }
         let mut account = self.active_account().ok_or(EngineError::NotLoggedIn)?;
         let prefs = self.storage.get_preferences();
         let fallback_name = self.get_known_game_name(app_id);
@@ -2624,6 +2662,9 @@ impl SteamEngine {
         app_id: i32,
         updates: &[(String, f64)],
     ) -> Result<GameSamData, EngineError> {
+        if app_id <= 0 {
+            return Err(EngineError::Local(APP_ID_INVALID_MESSAGE.to_string()));
+        }
         let mut account = self.active_account().ok_or(EngineError::NotLoggedIn)?;
         let prefs = self.storage.get_preferences();
         let fallback_name = self.get_known_game_name(app_id);
@@ -2737,6 +2778,9 @@ impl SteamEngine {
         app_id: i32,
         reset_stats: bool,
     ) -> Result<GameSamData, EngineError> {
+        if app_id <= 0 {
+            return Err(EngineError::Local(APP_ID_INVALID_MESSAGE.to_string()));
+        }
         let current = self.get_sam_data(app_id).await?;
         let lock_ids = sam_lock_ids(&current.achievements);
         let mut updated = if !lock_ids.is_empty() {
@@ -2905,7 +2949,9 @@ impl SteamEngine {
                 }
             }
             for game in unified_games {
-                merged.insert(game.app_id, game);
+                if !is_excluded_app_id(game.app_id) {
+                    merged.insert(game.app_id, game);
+                }
             }
         }
 
@@ -2915,6 +2961,9 @@ impl SteamEngine {
             .fetch_remote_owned_games(&steam_id, prefs.steam_web_api_key.as_deref())
             .await;
         for game in remote_games {
+            if is_excluded_app_id(game.app_id) {
+                continue;
+            }
             if let Some(existing) = merged.get_mut(&game.app_id) {
                 merge_game_item(existing, &game);
             } else {
@@ -2924,6 +2973,9 @@ impl SteamEngine {
 
         // 2. Local installed appmanifest_*.acf.
         for local in self.local_steam.scan_installed_games() {
+            if is_excluded_app_id(local.app_id) {
+                continue;
+            }
             if let Some(existing) = merged.get_mut(&local.app_id) {
                 merge_game_item(existing, &local);
             } else {
@@ -2938,6 +2990,7 @@ impl SteamEngine {
 
         // 4. Local binary stats achievement counts.
         let mut final_games: Vec<GameItem> = merged.into_values().collect();
+        retain_library_games(&mut final_games);
         self.local_steam
             .enrich_local_achievement_counts(&steam_id, &mut final_games);
         sort_games(&mut final_games);
@@ -3069,7 +3122,7 @@ impl SteamEngine {
                         let Ok(app_id_i32) = i32::try_from(app_id) else {
                             continue;
                         };
-                        if app_id_i32 <= 0 {
+                        if is_excluded_app_id(app_id_i32) {
                             continue;
                         }
                         licensed_ids.push(app_id_i32);
@@ -3121,7 +3174,7 @@ impl SteamEngine {
                     let Ok(app_id_i32) = i32::try_from(app_id) else {
                         continue;
                     };
-                    if app_id_i32 <= 0 {
+                    if is_excluded_app_id(app_id_i32) {
                         continue;
                     }
                     self.artwork.ingest_pics_common(app_id_i32, common);
@@ -3371,6 +3424,22 @@ impl Drop for TempGameSessionGuard {
             let batch = self.engine.current_idling_batch();
             self.engine.broadcast_games_played(&batch, false);
         }
+    }
+}
+
+/// Decides whether a free-license callback should re-broadcast the idling
+/// games list, and which batch to send. The batch is read at callback time
+/// (never the batch captured when the request was spawned) so stopping or
+/// changing idling while the license request is in flight cannot resurrect
+/// stale games. Temporary SAM game sessions suppress the re-broadcast.
+fn free_license_rebroadcast_batch(
+    temp_game_session_active: bool,
+    current_batch: impl FnOnce() -> Vec<i32>,
+) -> Option<Vec<i32>> {
+    if temp_game_session_active {
+        None
+    } else {
+        Some(current_batch())
     }
 }
 
@@ -4209,6 +4278,106 @@ mod tests {
         let blank_status = build_games_played_packet(&[730], Some("   "));
         assert_eq!(blank_status.games_played.len(), 1);
         assert_eq!(blank_status.games_played[0].game_extra_info, None);
+    }
+
+    #[tokio::test]
+    async fn update_presence_persists_persona_and_custom_status_without_cm() {
+        let (_dir, engine) = test_engine();
+        activate_profile(&engine, sample_profile());
+
+        let saved = engine
+            .update_presence(" busy ", Some("  At work  "))
+            .unwrap();
+        assert_eq!(saved.persona_state, "Busy");
+        assert_eq!(saved.custom_status.as_deref(), Some("At work"));
+        let stored = engine.storage.find_record(&saved.key).unwrap();
+        assert_eq!(stored.persona_state, "Busy");
+        assert_eq!(stored.custom_status.as_deref(), Some("At work"));
+        assert_eq!(
+            engine.active_account().unwrap().custom_status.as_deref(),
+            Some("At work")
+        );
+
+        let cleared = engine.update_presence("unknown", Some("   ")).unwrap();
+        assert_eq!(cleared.persona_state, "Online");
+        assert_eq!(cleared.custom_status, None);
+        assert_eq!(
+            engine
+                .storage
+                .find_record(&cleared.key)
+                .unwrap()
+                .custom_status,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_current_idling_batch_without_session_is_noop() {
+        let (_dir, engine) = test_engine();
+        engine
+            .set_overlay_idling_apps("unlocker", &[730, 731])
+            .await;
+        engine.broadcast_current_idling_batch(false);
+        assert_eq!(engine.current_idling_batch(), vec![730, 731]);
+    }
+
+    #[test]
+    fn free_license_rebroadcast_uses_callback_time_batch() {
+        // The batch may change or be cleared while the license request is in
+        // flight; the callback must use the current batch, not the captured one.
+        let captured = vec![730];
+        let rebroadcast =
+            free_license_rebroadcast_batch(false, || vec![440, 620]).expect("rebroadcast");
+        assert_eq!(rebroadcast, vec![440, 620]);
+        assert_ne!(rebroadcast, captured);
+
+        let cleared = free_license_rebroadcast_batch(false, Vec::new);
+        assert_eq!(cleared, Some(Vec::new()));
+
+        // Temporary SAM game sessions suppress the callback re-broadcast.
+        let mut read_current = false;
+        let suppressed = free_license_rebroadcast_batch(true, || {
+            read_current = true;
+            vec![730]
+        });
+        assert_eq!(suppressed, None);
+        assert!(!read_current);
+    }
+
+    #[tokio::test]
+    async fn sam_operations_reject_invalid_app_id() {
+        let (_dir, engine) = test_engine();
+        let expected = APP_ID_INVALID_MESSAGE;
+        for app_id in [0, -1] {
+            assert_eq!(
+                engine.get_sam_data(app_id).await.unwrap_err().to_string(),
+                expected
+            );
+            assert_eq!(
+                engine
+                    .update_sam_achievements(app_id, &[], &[])
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                engine
+                    .update_sam_stats(app_id, &[])
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                engine
+                    .reset_sam(app_id, false)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
