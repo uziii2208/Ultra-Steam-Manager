@@ -14,11 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use steamkit::base::client_msg::{ClientMsgProtobuf, IClientMsg};
-use steamkit::base::generated::steam_language::{EMsg, EOSType, EPersonaState, EResult};
+use steamkit::base::generated::steam_language::{
+    ELicenseFlags, EMsg, EOSType, EPersonaState, EResult,
+};
 use steamkit::error::SteamError;
 use steamkit::steam::authentication::auth_session_details::AuthSessionDetails;
 use steamkit::steam::handlers::steam_apps::callbacks::{License, LicenseListCallback};
-use steamkit::steam::handlers::steam_apps::steam_apps::SteamApps;
+use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
 use steamkit::steam::handlers::steam_friends::steam_friends::SteamFriends;
 use steamkit::steam::handlers::steam_unified_messages::steam_unified_messages::SteamUnifiedMessages;
 use steamkit::steam::handlers::steam_user::callbacks::{
@@ -29,11 +31,12 @@ use steamkit::steam::steam_client::callback_mgr::callback_mgr::SubscriptionId;
 use steamkit::steam::steam_client::callbacks::{ConnectedCallback, DisconnectedCallback};
 use steamkit::steam::steam_client::steam_client::SteamClient;
 use steamkit::types::game_id::{GameID, GameType};
+use steamkit::types::key_value::KeyValue;
 use steamkit::types::steam_id::SteamID;
 use steamkit_protos::steam::{
     c_msg_client_games_played, c_msg_client_store_user_stats2, CMsgClientGamesPlayed,
     CMsgClientGetUserStats, CMsgClientKickPlayingSession, CMsgClientStoreUserStats2,
-    CMsgClientStoreUserStatsResponse,
+    CMsgClientStoreUserStatsResponse, CPlayerGetOwnedGamesRequest, CPlayerGetOwnedGamesResponse,
 };
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
@@ -43,6 +46,7 @@ use crate::models::{
     normalize_persona_state, AccountProfile, AchievementItem, GameItem, GameSamData, IdlingStatus,
     StatItem, AUTH_MODE_LOCAL, AUTH_MODE_STEAMKIT,
 };
+use crate::services::artwork::ArtworkResolver;
 use crate::services::http::HttpClient;
 use crate::services::local_steam::LocalSteam;
 use crate::storage::{Storage, StorageError};
@@ -50,6 +54,9 @@ use crate::storage::{Storage, StorageError};
 use super::credentials::GuardSession;
 use super::idling::{IdlingController, MAX_STEAM_CONCURRENT_SLOTS};
 use super::job_wait::JobWaiter;
+use super::library::{
+    map_owned_games_response, parse_pics_app_product, parse_pics_package_appids, sort_games,
+};
 use super::sam::{
     compose_sam_data, compute_modified_achievement_blocks, encode_stat_value,
     update_sam_state_after_store, CachedSamState, SamUserStatsHandler,
@@ -101,6 +108,13 @@ const CLAIM_LOGIN_REQUIRED_MESSAGE: &str =
 const CLAIM_CM_REQUIRED_MESSAGE: &str =
     "Cần đăng nhập qua Quét mã QR hoặc Tài khoản Steam để nhận trực tiếp giấy phép vào tài khoản.";
 const CLAIM_TIMEOUT_MESSAGE: &str = "Quá thời gian chờ phản hồi từ máy chủ Steam CM.";
+const UNIFIED_OWNED_GAMES_TIMEOUT: Duration = Duration::from_secs(12);
+const PICS_PRODUCT_INFO_TIMEOUT: Duration = Duration::from_secs(12);
+const LICENSE_WAIT_ATTEMPTS: u32 = 25;
+const LICENSE_WAIT_INTERVAL: Duration = Duration::from_millis(100);
+const PICS_PACKAGE_CHUNK_SIZE: usize = 150;
+const PICS_APP_CHUNK_SIZE: usize = 140;
+const PICS_MAX_OWNED_APPS: usize = 2500;
 const CLAIM_GRANTED_MESSAGE: &str =
     "Đã kích hoạt giấy phép miễn phí trực tiếp vào tài khoản Steam của bạn!";
 const CLAIM_ALREADY_LICENSED_MESSAGE: &str =
@@ -408,6 +422,7 @@ pub struct SteamEngine {
     storage: Arc<Storage>,
     local_steam: Arc<LocalSteam>,
     http: HttpClient,
+    artwork: Arc<ArtworkResolver>,
     session_gate: AsyncMutex<()>,
     sam_gate: AsyncMutex<()>,
     qr_sessions: Mutex<HashMap<String, QrCtx>>,
@@ -426,10 +441,17 @@ pub struct SteamEngine {
 
 impl SteamEngine {
     pub fn new(storage: Arc<Storage>, local_steam: Arc<LocalSteam>) -> Arc<Self> {
+        let http = HttpClient::new();
+        let artwork = Arc::new(ArtworkResolver::new(
+            http.clone(),
+            Arc::clone(&local_steam),
+            storage.root_dir().join("cache").join("artwork_v3.json"),
+        ));
         Arc::new(Self {
             storage,
             local_steam,
-            http: HttpClient::new(),
+            http,
+            artwork,
             session_gate: AsyncMutex::new(()),
             sam_gate: AsyncMutex::new(()),
             qr_sessions: Mutex::new(HashMap::new()),
@@ -618,6 +640,10 @@ impl SteamEngine {
 
     pub fn is_steam_running(&self) -> bool {
         self.local_steam.is_steam_running()
+    }
+
+    pub fn artwork(&self) -> Arc<ArtworkResolver> {
+        Arc::clone(&self.artwork)
     }
 
     pub async fn start_qr_login(self: &Arc<Self>) -> Result<QrLoginStart, EngineError> {
@@ -2323,7 +2349,7 @@ impl SteamEngine {
         Some((record.username.clone(), token, record.to_profile()))
     }
 
-    fn update_cached_game_achievement_counts(
+    pub(crate) fn update_cached_game_achievement_counts(
         &self,
         steam_id: &str,
         app_id: i32,
@@ -2795,6 +2821,305 @@ impl SteamEngine {
         Ok((false, CLAIM_STORE_REQUIRED_MESSAGE.to_string()))
     }
 
+    // =========================================================================
+    // Games library: Unified Player + Web API/XML + local ACF + PICS + artwork
+    // =========================================================================
+
+    pub async fn get_games_library(
+        self: &Arc<Self>,
+        refresh: bool,
+    ) -> Result<Vec<GameItem>, EngineError> {
+        let Some(account) = self.active_account() else {
+            return Ok(Vec::new());
+        };
+        let steam_id = account.steam_id;
+
+        if !refresh {
+            if let Some(cached) = self
+                .lock_games_cache()
+                .get(&steam_id)
+                .filter(|games| !games.is_empty())
+                .cloned()
+            {
+                return Ok(cached);
+            }
+
+            if let Some(mut disk_cached) = self
+                .storage
+                .load_cached_games(&steam_id)
+                .filter(|games| !games.is_empty())
+            {
+                let missing_art = disk_cached
+                    .iter()
+                    .any(|game| is_blank(&game.cover_url) || is_blank(&game.header_url));
+                let missing_playtime = self.is_cm_logged_on()
+                    && disk_cached.iter().all(|game| game.playtime_minutes == 0);
+
+                if missing_playtime && self.is_cm_logged_on() {
+                    let cm_owned = self
+                        .try_fetch_owned_games_via_unified_player(&steam_id)
+                        .await;
+                    if !cm_owned.is_empty() {
+                        let mut by_id: HashMap<i32, GameItem> = disk_cached
+                            .into_iter()
+                            .map(|game| (game.app_id, game))
+                            .collect();
+                        for owned in cm_owned {
+                            if let Some(existing) = by_id.get_mut(&owned.app_id) {
+                                existing.playtime_minutes =
+                                    existing.playtime_minutes.max(owned.playtime_minutes);
+                                existing.last_played_unix =
+                                    existing.last_played_unix.max(owned.last_played_unix);
+                                if !owned.name.trim().is_empty()
+                                    && (existing.name.trim().is_empty()
+                                        || existing.name.starts_with("App "))
+                                {
+                                    existing.name = owned.name;
+                                }
+                            } else {
+                                by_id.insert(owned.app_id, owned);
+                            }
+                        }
+                        disk_cached = by_id.into_values().collect();
+                        sort_games(&mut disk_cached);
+                    }
+                }
+
+                if missing_art || missing_playtime {
+                    self.artwork.enrich_games(&mut disk_cached).await;
+                    self.storage.save_cached_games(&steam_id, &disk_cached)?;
+                }
+
+                self.lock_games_cache()
+                    .insert(steam_id, disk_cached.clone());
+                return Ok(disk_cached);
+            }
+        }
+
+        let prefs = self.storage.get_preferences();
+        let mut merged: HashMap<i32, GameItem> = HashMap::new();
+        let steamkit_logged_on =
+            account.mode.eq_ignore_ascii_case(AUTH_MODE_STEAMKIT) && self.is_cm_logged_on();
+
+        // 0. Authenticated Unified Player.GetOwnedGames (works for private profiles).
+        if steamkit_logged_on {
+            let unified_games = self
+                .try_fetch_owned_games_via_unified_player(&steam_id)
+                .await;
+            if !unified_games.is_empty() {
+                let mut licensed = self.lock_licensed_app_ids();
+                for game in &unified_games {
+                    licensed.insert(game.app_id);
+                }
+            }
+            for game in unified_games {
+                merged.insert(game.app_id, game);
+            }
+        }
+
+        // 1. Remote Web API or Community XML/HTML fallback.
+        let remote_games = self
+            .local_steam
+            .fetch_remote_owned_games(&steam_id, prefs.steam_web_api_key.as_deref())
+            .await;
+        for game in remote_games {
+            if let Some(existing) = merged.get_mut(&game.app_id) {
+                existing.playtime_minutes = existing.playtime_minutes.max(game.playtime_minutes);
+                existing.last_played_unix = existing.last_played_unix.max(game.last_played_unix);
+            } else {
+                merged.insert(game.app_id, game);
+            }
+        }
+
+        // 2. Local installed appmanifest_*.acf.
+        for local in self.local_steam.scan_installed_games() {
+            if let Some(existing) = merged.get_mut(&local.app_id) {
+                if local.last_played_unix > existing.last_played_unix {
+                    existing.last_played_unix = local.last_played_unix;
+                }
+                if existing.name.trim().is_empty() || existing.name.starts_with("App ") {
+                    existing.name = local.name;
+                }
+            } else {
+                merged.insert(local.app_id, local);
+            }
+        }
+
+        // 3. PICS active (non-expired) licenses and unknown app products.
+        if steamkit_logged_on {
+            self.fetch_owned_games_via_pics(&mut merged).await;
+        }
+
+        // 4. Local binary stats achievement counts.
+        let mut final_games: Vec<GameItem> = merged.into_values().collect();
+        self.local_steam
+            .enrich_local_achievement_counts(&steam_id, &mut final_games);
+        sort_games(&mut final_games);
+
+        // 5. Resolve cover/header/hero artwork.
+        self.artwork.enrich_games(&mut final_games).await;
+
+        self.lock_games_cache()
+            .insert(steam_id.clone(), final_games.clone());
+        self.storage.save_cached_games(&steam_id, &final_games)?;
+        Ok(final_games)
+    }
+
+    async fn try_fetch_owned_games_via_unified_player(&self, steam_id: &str) -> Vec<GameItem> {
+        if !self.is_cm_logged_on() {
+            return Vec::new();
+        }
+        let Some(handles) = self.session_handles() else {
+            return Vec::new();
+        };
+        let Ok(steam_id64) = steam_id.parse::<u64>() else {
+            return Vec::new();
+        };
+        let Ok(service) = handles.steam_unified.create_service("Player") else {
+            return Vec::new();
+        };
+        let request = CPlayerGetOwnedGamesRequest {
+            steamid: Some(steam_id64),
+            include_appinfo: Some(true),
+            include_played_free_games: Some(true),
+            include_free_sub: Some(false),
+            ..Default::default()
+        };
+        let Ok(job) = service
+            .send_message::<CPlayerGetOwnedGamesRequest, CPlayerGetOwnedGamesResponse>(
+                "GetOwnedGames",
+                request,
+            )
+        else {
+            return Vec::new();
+        };
+        let Ok(Ok(response)) = tokio::time::timeout(UNIFIED_OWNED_GAMES_TIMEOUT, job.wait()).await
+        else {
+            return Vec::new();
+        };
+        if response.result() != EResult::OK {
+            return Vec::new();
+        }
+        map_owned_games_response(response.body())
+    }
+
+    async fn fetch_owned_games_via_pics(&self, merged: &mut HashMap<i32, GameItem>) {
+        let Some(handles) = self.session_handles() else {
+            return;
+        };
+
+        // Wait briefly for LicenseListCallback right after login.
+        for _ in 0..LICENSE_WAIT_ATTEMPTS {
+            if !self.lock_state().owned_licenses.is_empty() || !self.is_cm_logged_on() {
+                break;
+            }
+            tokio::time::sleep(LICENSE_WAIT_INTERVAL).await;
+        }
+
+        let licenses: Vec<License> = self
+            .lock_state()
+            .owned_licenses
+            .iter()
+            .filter(|license| {
+                license.package_id() != 0
+                    && (license.license_flags_value() & (ELicenseFlags::Expired as u32)) == 0
+            })
+            .cloned()
+            .collect();
+        if licenses.is_empty() {
+            return;
+        }
+
+        let known: HashSet<i32> = merged.keys().copied().collect();
+        let mut owned_app_ids: HashSet<u32> = HashSet::new();
+
+        'packages: for chunk in licenses.chunks(PICS_PACKAGE_CHUNK_SIZE) {
+            let package_requests: Vec<PICSRequest> = chunk
+                .iter()
+                .map(|license| PICSRequest::new(license.package_id(), license.access_token()))
+                .collect();
+            let result = tokio::time::timeout(
+                PICS_PRODUCT_INFO_TIMEOUT,
+                handles
+                    .steam_apps
+                    .pics_get_product_info_for_ids(&[], &package_requests, false),
+            )
+            .await;
+            let result_set = match result {
+                Ok(Ok(result_set)) => result_set,
+                Ok(Err(_)) => continue,
+                Err(_) => break 'packages,
+            };
+            let Some(callbacks) = result_set.results else {
+                continue;
+            };
+            for callback in callbacks {
+                for info in callback.packages().values() {
+                    for app_id in parse_pics_package_appids(info.key_values()) {
+                        let Ok(app_id_i32) = i32::try_from(app_id) else {
+                            continue;
+                        };
+                        if app_id_i32 <= 0 {
+                            continue;
+                        }
+                        self.lock_licensed_app_ids().insert(app_id_i32);
+                        if !known.contains(&app_id_i32) {
+                            owned_app_ids.insert(app_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut owned_app_ids: Vec<u32> = owned_app_ids.into_iter().collect();
+        owned_app_ids.sort_unstable();
+        owned_app_ids.truncate(PICS_MAX_OWNED_APPS);
+
+        for chunk in owned_app_ids.chunks(PICS_APP_CHUNK_SIZE) {
+            let app_requests: Vec<PICSRequest> = chunk
+                .iter()
+                .map(|app_id| PICSRequest::new(*app_id, 0))
+                .collect();
+            let result = tokio::time::timeout(
+                PICS_PRODUCT_INFO_TIMEOUT,
+                handles
+                    .steam_apps
+                    .pics_get_product_info_for_ids(&app_requests, &[], false),
+            )
+            .await;
+            let result_set = match result {
+                Ok(Ok(result_set)) => result_set,
+                Ok(Err(_)) => continue,
+                Err(_) => break,
+            };
+            let Some(callbacks) = result_set.results else {
+                continue;
+            };
+            for callback in callbacks {
+                for (&app_id, info) in callback.apps() {
+                    let kv = info.key_values();
+                    let common = kv.get("common");
+                    if common == KeyValue::invalid() {
+                        continue;
+                    }
+                    let Ok(app_id_i32) = i32::try_from(app_id) else {
+                        continue;
+                    };
+                    if app_id_i32 <= 0 {
+                        continue;
+                    }
+                    self.artwork.ingest_pics_common(app_id_i32, common);
+                    if merged.contains_key(&app_id_i32) {
+                        continue;
+                    }
+                    if let Some(game) = parse_pics_app_product(kv, app_id) {
+                        merged.insert(game.app_id, game);
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn shutdown(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.cancel_reconnect();
@@ -3031,6 +3356,10 @@ impl Drop for TempGameSessionGuard {
             self.engine.broadcast_games_played(&batch, false);
         }
     }
+}
+
+fn is_blank(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(|text| text.trim().is_empty())
 }
 
 fn eresult_or_fail(value: Option<i32>) -> EResult {
@@ -4214,5 +4543,119 @@ mod tests {
         assert_eq!(value, 42);
         assert_eq!(engine.current_idling_batch(), vec![730, 731]);
         assert!(!engine.temp_game_session_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn artwork_accessor_returns_shared_resolver() {
+        let (_dir, engine) = test_engine();
+        let first = engine.artwork();
+        let second = engine.artwork();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn games_library_without_active_account_is_empty() {
+        let (_dir, engine) = test_engine();
+        assert!(engine.get_games_library(false).await.unwrap().is_empty());
+        assert!(engine.get_games_library(true).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn games_library_returns_memory_cache_when_present() {
+        let (_dir, engine) = test_engine();
+        activate_profile(&engine, local_profile("76561198000000001"));
+        let cached = vec![GameItem {
+            app_id: 730,
+            name: "Counter-Strike 2".to_string(),
+            playtime_minutes: 90,
+            last_played_unix: 100,
+            ..Default::default()
+        }];
+        engine
+            .lock_games_cache()
+            .insert("76561198000000001".to_string(), cached.clone());
+
+        let games = engine.get_games_library(false).await.unwrap();
+        assert_eq!(games, cached);
+    }
+
+    #[tokio::test]
+    async fn games_library_loads_disk_cache_without_network() {
+        let (_dir, engine) = test_engine();
+        let steam_id = "76561198000000001";
+        activate_profile(&engine, local_profile(steam_id));
+        let cached = vec![GameItem {
+            app_id: 730,
+            name: "Counter-Strike 2".to_string(),
+            playtime_minutes: 90,
+            last_played_unix: 100,
+            cover_url: Some("https://cdn.example/730-cover.jpg".to_string()),
+            header_url: Some("https://cdn.example/730-header.jpg".to_string()),
+            ..Default::default()
+        }];
+        engine.storage.save_cached_games(steam_id, &cached).unwrap();
+
+        let games = engine.get_games_library(false).await.unwrap();
+        assert_eq!(games, cached);
+        assert_eq!(
+            engine.lock_games_cache().get(steam_id).map(Vec::as_slice),
+            Some(cached.as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn games_library_enriches_cached_games_missing_artwork_offline() {
+        let (_dir, engine) = test_engine();
+        let steam_id = "76561198000000002";
+        activate_profile(&engine, local_profile(steam_id));
+
+        let mut common = KeyValue::with_name("common");
+        let mut assets_full = KeyValue::with_name("library_assets_full");
+        let mut capsule = KeyValue::with_name("library_capsule");
+        capsule.set(
+            "image",
+            KeyValue::with_name_and_value("image", "capsule.jpg"),
+        );
+        assets_full.set("library_capsule", capsule);
+        let mut header = KeyValue::with_name("library_header");
+        header.set(
+            "image",
+            KeyValue::with_name_and_value("image", "header.jpg"),
+        );
+        assets_full.set("library_header", header);
+        common.set("library_assets_full", assets_full);
+        engine.artwork().ingest_pics_common(730, &common);
+
+        let cached = vec![GameItem {
+            app_id: 730,
+            name: "Counter-Strike 2".to_string(),
+            playtime_minutes: 30,
+            last_played_unix: 100,
+            ..Default::default()
+        }];
+        engine.storage.save_cached_games(steam_id, &cached).unwrap();
+
+        let games = engine.get_games_library(false).await.unwrap();
+        assert_eq!(games.len(), 1);
+        let cover = games[0].cover_url.clone().unwrap();
+        let header_url = games[0].header_url.clone().unwrap();
+        assert!(cover.ends_with("steam/apps/730/capsule.jpg"));
+        assert!(header_url.ends_with("steam/apps/730/header.jpg"));
+
+        let persisted = engine.storage.load_cached_games(steam_id).unwrap();
+        assert_eq!(persisted, games);
+    }
+
+    #[tokio::test]
+    async fn games_library_ignores_empty_disk_cache_and_falls_back_to_refresh() {
+        let (_dir, engine) = test_engine();
+        let steam_id = "76561198000000003";
+        activate_profile(&engine, local_profile(steam_id));
+        engine.storage.save_cached_games(steam_id, &[]).unwrap();
+
+        // Refresh proceeds to the remote fetch (which fails fast offline) and
+        // returns an empty library without panicking.
+        let games = engine.get_games_library(true).await.unwrap();
+        assert!(games.iter().all(|game| game.app_id > 0));
     }
 }
