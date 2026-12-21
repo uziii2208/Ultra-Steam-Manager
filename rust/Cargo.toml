@@ -1,0 +1,46 @@
+[package]
+name = "ultra-steam-manager"
+version = "1.2.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "ultra_steam_manager"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ultra-steam-manager"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "io-util"] }
+tokio-util = "0.7"
+steamkit-rs = "1.0.2"
+steamkit-rs-protos = "1.0.2"
+prost = "0.14"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+base64 = "0.22"
+keyring = { version = "3", features = ["sync-secret-service"] }
+dirs = "6"
+unicode-normalization = "0.1"
+qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# steamkit-rs 1.0.2 does not compile on non-Windows targets as published:
+# WindowsMachineInfoProvider is missing #[cfg(target_os = "windows")].
+# vendor/steamkit-rs is the 1.0.2 source with only that cfg fix.
+[patch.crates-io]
+steamkit-rs = { path = "vendor/steamkit-rs" }
