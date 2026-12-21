@@ -5,7 +5,7 @@
 //! Preferences store the resulting `file:<path>` reference. Legacy
 //! `data:image/...;base64,...` values are still accepted (bounded to 16 MiB).
 
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
@@ -38,12 +38,8 @@ pub fn pick_background_file() -> Option<PathBuf> {
 ///
 /// Returns the preference value `file:<absolute path>` on success.
 pub fn process_background_file(src: &Path, data_dir: &Path) -> Result<String, String> {
-    let metadata =
-        std::fs::metadata(src).map_err(|err| format!("Không thể đọc tệp ảnh nền: {err}"))?;
-    if metadata.len() > MAX_BACKGROUND_SOURCE_BYTES as u64 {
-        return Err("Tệp ảnh nền quá lớn.".to_string());
-    }
-    let bytes = std::fs::read(src).map_err(|err| format!("Không thể đọc tệp ảnh nền: {err}"))?;
+    let bytes =
+        read_source_file(src, false)?.ok_or_else(|| "Không thể đọc tệp ảnh nền.".to_string())?;
     let decoded = decode_resized_rgba(&bytes, (MAX_BACKGROUND_WIDTH, MAX_BACKGROUND_HEIGHT))?;
 
     let mut png = Vec::new();
@@ -117,14 +113,9 @@ pub fn load_background(
         let Some(path) = resolve_background_path(Some(pref), data_dir) else {
             return Err("Đường dẫn ảnh nền không hợp lệ.".to_string());
         };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(format!("Không thể đọc tệp ảnh nền: {err}")),
+        let Some(bytes) = read_source_file(&path, true)? else {
+            return Ok(None);
         };
-        if bytes.len() > MAX_BACKGROUND_SOURCE_BYTES {
-            return Err("Tệp ảnh nền quá lớn.".to_string());
-        }
         let decoded = decode_resized_rgba(&bytes, (MAX_BACKGROUND_WIDTH, MAX_BACKGROUND_HEIGHT))?;
         return Ok(Some(decoded));
     }
@@ -136,6 +127,55 @@ pub fn load_background(
     }
 
     Err("Định dạng ảnh nền không được hỗ trợ.".to_string())
+}
+
+/// Read at most `max_bytes` from `reader` without ever consuming unbounded
+/// input (a `File`/`take` guard limits the read to `max_bytes + 1` bytes).
+fn read_limited<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(max_bytes as u64 + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Không thể đọc tệp ảnh nền: {err}"))?;
+    if bytes.len() > max_bytes {
+        return Err("Tệp ảnh nền quá lớn.".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Open a regular file with bounded reads.
+///
+/// Rejects non-regular files (device nodes such as `/dev/zero`, FIFOs,
+/// directories) before opening them, enforces `MAX_BACKGROUND_SOURCE_BYTES`
+/// twice (stat + opened descriptor) and reads through a `take` guard so a
+/// growing or unbounded source can never hang or OOM the UI thread.
+fn read_source_file(path: &Path, missing_ok: bool) -> Result<Option<Vec<u8>>, String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if missing_ok && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Không thể đọc tệp ảnh nền: {err}")),
+    };
+    if !metadata.is_file() {
+        return Err("Đường dẫn ảnh nền không phải tệp hợp lệ.".to_string());
+    }
+    if metadata.len() > MAX_BACKGROUND_SOURCE_BYTES as u64 {
+        return Err("Tệp ảnh nền quá lớn.".to_string());
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if missing_ok && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Không thể đọc tệp ảnh nền: {err}")),
+    };
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("Không thể đọc thông tin tệp ảnh nền: {err}"))?;
+    if !opened.is_file() {
+        return Err("Đường dẫn ảnh nền không phải tệp hợp lệ.".to_string());
+    }
+    if opened.len() > MAX_BACKGROUND_SOURCE_BYTES as u64 {
+        return Err("Tệp ảnh nền quá lớn.".to_string());
+    }
+    read_limited(file, MAX_BACKGROUND_SOURCE_BYTES).map(Some)
 }
 
 fn decode_legacy_data_url(pref: &str) -> Result<Vec<u8>, String> {
@@ -289,6 +329,40 @@ mod tests {
         assert!(load_background(Some("data:image/png;base64,"), dir.path()).is_err());
         // Valid base64 but not an image.
         assert!(load_background(Some("data:image/png;base64,AAAA"), dir.path()).is_err());
+    }
+
+    #[test]
+    fn bounded_reader_rejects_unbounded_stream_without_reading_forever() {
+        assert!(read_limited(std::io::repeat(b'x'), 32).is_err());
+        let exact = read_limited(Cursor::new(vec![7u8; 32]), 32).expect("exact limit ok");
+        assert_eq!(exact.len(), 32);
+        assert!(read_limited(Cursor::new(vec![7u8; 33]), 32).is_err());
+    }
+
+    #[test]
+    fn load_background_rejects_oversized_sparse_and_non_regular_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Sparse file larger than the 64 MiB guard must be rejected from
+        // metadata without reading its contents.
+        let sparse = dir.path().join("sparse.png");
+        let file = std::fs::File::create(&sparse).expect("create sparse");
+        file.set_len(MAX_BACKGROUND_SOURCE_BYTES as u64 + 1)
+            .expect("set sparse length");
+        drop(file);
+        let sparse_pref = format!("file:{}", sparse.display());
+        assert!(load_background(Some(&sparse_pref), dir.path()).is_err());
+        assert!(process_background_file(&sparse, dir.path()).is_err());
+
+        // Device nodes / FIFOs are rejected before opening (so /dev/zero can
+        // never hang or allocate without bound).
+        if Path::new("/dev/zero").exists() {
+            assert!(load_background(Some("file:/dev/zero"), dir.path()).is_err());
+            assert!(process_background_file(Path::new("/dev/zero"), dir.path()).is_err());
+        }
+        assert!(
+            load_background(Some(&format!("file:{}", dir.path().display())), dir.path()).is_err()
+        );
     }
 
     #[test]

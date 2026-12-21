@@ -6,6 +6,8 @@
 //! never aborts the app; callers fall back to minimizing the window instead of
 //! hiding it.
 
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -58,9 +60,67 @@ impl Drop for TrayHandle {
     }
 }
 
+/// Probe the session D-Bus for `org.kde.StatusNotifierWatcher`.
+///
+/// The `ksni` backend used by `tray-icon` on Linux assumes a StatusNotifier
+/// host is available and can return `Ok` even when no tray watcher exists
+/// (e.g. stock GNOME without an AppIndicator extension). Without this probe,
+/// close-to-tray would hide the window with no tray icon to restore it.
+///
+/// Uses `dbus-send` with a 500 ms reply timeout, null stdin and discarded
+/// stderr; any spawn/timeout/malformed-output failure returns `false`.
+pub fn sni_watcher_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("dbus-send")
+            .args([
+                "--session",
+                "--reply-timeout=500",
+                "--print-reply=literal",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.kde.StatusNotifierWatcher",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .any(|token| token == "true"),
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Decode `png_bytes` into a tray icon, create the tray with `Open` / `Hide` /
 /// `Quit` menu items and return a handle plus a receiver of menu actions.
+///
+/// Returns `Err` (never panics) when no StatusNotifier watcher is reachable or
+/// the icon/tray cannot be created, so callers fall back to minimizing.
 pub fn create_tray_icon(png_bytes: &[u8]) -> Result<(TrayHandle, Receiver<TrayAction>), String> {
+    create_tray_icon_with_watcher(png_bytes, sni_watcher_available())
+}
+
+fn create_tray_icon_with_watcher(
+    png_bytes: &[u8],
+    watcher_available: bool,
+) -> Result<(TrayHandle, Receiver<TrayAction>), String> {
+    if !watcher_available {
+        return Err("Không khả dụng khay hệ thống (thiếu StatusNotifierWatcher).".to_string());
+    }
+    create_tray_icon_unchecked(png_bytes)
+}
+
+fn create_tray_icon_unchecked(
+    png_bytes: &[u8],
+) -> Result<(TrayHandle, Receiver<TrayAction>), String> {
     let decoded = image::load_from_memory(png_bytes)
         .map_err(|err| format!("Không thể giải mã biểu tượng khay: {err}"))?;
     let rgba = decoded.to_rgba8();
@@ -196,14 +256,34 @@ mod tests {
 
     #[test]
     fn create_tray_icon_rejects_invalid_png_without_panicking() {
+        assert!(create_tray_icon_unchecked(b"not a png").is_err());
+        assert!(create_tray_icon_unchecked(&[]).is_err());
+        assert!(create_tray_icon_with_watcher(b"not a png", true).is_err());
         assert!(create_tray_icon(b"not a png").is_err());
-        assert!(create_tray_icon(&[]).is_err());
+    }
+
+    #[test]
+    fn create_tray_icon_rejects_when_sni_watcher_is_unavailable() {
+        let error = match create_tray_icon_with_watcher(tray_asset_png(), false) {
+            Ok(_) => panic!("tray creation must fail without a watcher"),
+            Err(message) => message,
+        };
+        assert!(error.contains("StatusNotifierWatcher"));
+    }
+
+    #[test]
+    fn sni_watcher_probe_never_panics() {
+        // The probe may legitimately return true or false depending on the
+        // desktop session; it must always return without hanging and only be
+        // treated as available when the watcher owner is reported as true.
+        let _available = sni_watcher_available();
     }
 
     #[test]
     fn create_tray_icon_never_panics_in_headless_environment() {
-        // Desktop sessions without a StatusNotifierItem watcher may return Err;
-        // either outcome is acceptable as long as creation does not panic.
+        // Desktop sessions without a StatusNotifierItem watcher return Err;
+        // with a watcher present Ok is possible. Either outcome is acceptable
+        // as long as creation does not panic.
         match create_tray_icon(tray_asset_png()) {
             Ok((handle, rx)) => {
                 let actions = poll_actions(&rx);

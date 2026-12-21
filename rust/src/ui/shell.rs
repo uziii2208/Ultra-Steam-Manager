@@ -427,20 +427,24 @@ pub fn titlebar(
             4.0,
             dot_color,
         );
+        let (engine_label, engine_key) = if state.is_bootstrapping {
+            ("...", "window.engineReconnecting")
+        } else if state.engine_ready {
+            ("OK", "window.engineOnline")
+        } else {
+            ("!", "window.engineOffline")
+        };
         pill_painter.text(
             Pos2::new(engine_rect.left() + 24.0, engine_rect.center().y),
             Align2::LEFT_CENTER,
-            if lang == Language::Vi { "VI" } else { "EN" },
+            engine_label,
             FontId::proportional(11.0),
-            tokens.fg_muted,
+            if state.engine_ready && !state.is_bootstrapping {
+                tokens.fg_muted
+            } else {
+                tokens.warning
+            },
         );
-        let engine_key = if state.is_bootstrapping {
-            "window.engineReconnecting"
-        } else if state.engine_ready {
-            "window.engineOnline"
-        } else {
-            "window.engineOffline"
-        };
         let tip = t(lang, engine_key);
         let _ = titlebar_tooltip(!hide_tooltips, engine_response, &tip);
     }

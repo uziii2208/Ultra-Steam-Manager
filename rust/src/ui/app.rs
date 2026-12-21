@@ -26,6 +26,9 @@ use crate::ui::tray::{create_tray_icon, poll_actions, tray_asset_png, TrayAction
 use crate::ui::views::{self, ViewCtx};
 use crate::ui::widgets::{self, ToastStack};
 
+/// Minimum interval between filesystem stamp checks for a `file:` background.
+const BACKGROUND_STAMP_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Uploaded custom background texture and its pixel dimensions.
 pub struct TexturedBackground {
     pub handle: egui::TextureHandle,
@@ -53,6 +56,7 @@ pub struct UltraApp {
     background_pref_initialized: bool,
     applied_background_pref: Option<String>,
     applied_background_stamp: Option<(u64, Option<SystemTime>)>,
+    last_background_scan: Instant,
     startup_handled: bool,
     window_hidden: bool,
     shutdown_complete: bool,
@@ -67,8 +71,12 @@ impl UltraApp {
         Self::new_with_data_dir(cc, core, crate::storage::default_data_dir())
     }
 
-    /// Create the application shell with an explicit data directory (used when
-    /// the Core was configured with a `--data-dir` override).
+    /// Create the application shell with an explicit data directory.
+    ///
+    /// Call this from `main` whenever Core is configured with a `--data-dir`
+    /// override (Task 10) so custom-background file paths and
+    /// [`ViewCtx::data_dir`] match Core storage. [`Self::new`] delegates to
+    /// `storage::default_data_dir()` (honouring `USM_DATA_DIR`/XDG).
     pub fn new_with_data_dir(
         cc: &eframe::CreationContext<'_>,
         core: CoreHandle,
@@ -103,6 +111,7 @@ impl UltraApp {
             background_pref_initialized: false,
             applied_background_pref: None,
             applied_background_stamp: None,
+            last_background_scan: now,
             startup_handled: false,
             window_hidden: false,
             shutdown_complete: false,
@@ -128,12 +137,19 @@ impl UltraApp {
         let pref_changed = !self.background_pref_initialized
             || self.applied_background_pref.as_deref()
                 != prefs.custom_background_data_url.as_deref();
-        let stamp = background_stamp(prefs.custom_background_data_url.as_deref(), &self.data_dir);
-        if pref_changed || stamp != self.applied_background_stamp {
-            self.reload_background(ctx, prefs.custom_background_data_url.as_deref(), now);
-            self.applied_background_pref = prefs.custom_background_data_url.clone();
-            self.applied_background_stamp = stamp;
-            self.background_pref_initialized = true;
+        let scan_due = pref_changed
+            || now.saturating_duration_since(self.last_background_scan)
+                >= BACKGROUND_STAMP_INTERVAL;
+        if scan_due {
+            self.last_background_scan = now;
+            let stamp =
+                background_stamp(prefs.custom_background_data_url.as_deref(), &self.data_dir);
+            if pref_changed || stamp != self.applied_background_stamp {
+                self.reload_background(ctx, prefs.custom_background_data_url.as_deref(), now);
+                self.applied_background_pref = prefs.custom_background_data_url.clone();
+                self.applied_background_stamp = stamp;
+                self.background_pref_initialized = true;
+            }
         }
 
         let preset = get_theme(&prefs.theme);
@@ -236,7 +252,7 @@ impl UltraApp {
         }
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && !self.shutdown_complete {
+        if close_requested && !self.shutdown_complete && !self.quit_sent {
             match decide_close(snapshot.preferences.close_to_tray, tray_available) {
                 CloseAction::HideToTray => {
                     self.window_hidden = true;
@@ -285,6 +301,22 @@ impl UltraApp {
                 ctx.request_repaint_after(after);
             }
         }
+
+        let has_file_pref = resolve_background_path(
+            snapshot.preferences.custom_background_data_url.as_deref(),
+            &self.data_dir,
+        )
+        .is_some();
+        if has_file_pref {
+            let elapsed = now.saturating_duration_since(self.last_background_scan);
+            let remaining = BACKGROUND_STAMP_INTERVAL.saturating_sub(elapsed);
+            if !remaining.is_zero() {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+
+        self.toasts.prune(now);
+        schedule_toast_repaint(&self.toasts, ctx, Instant::now());
 
         self.last_logic_pass = Some(ctx.cumulative_pass_nr());
     }
@@ -475,10 +507,30 @@ impl eframe::App for UltraApp {
             self.tick(&ctx);
         }
         self.render(ui, &ctx);
+        schedule_toast_repaint(&self.toasts, &ctx, Instant::now());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.core.shutdown(Duration::from_secs(3));
+    }
+}
+
+/// Time until the earliest visible toast expires (saturates to zero for
+/// already-expired toasts).
+fn next_toast_repaint(toasts: &ToastStack, now: Instant) -> Option<Duration> {
+    toasts
+        .items()
+        .iter()
+        .map(|toast| toast.expires_at)
+        .min()
+        .map(|expires_at| expires_at.saturating_duration_since(now))
+}
+
+/// Ask egui to wake up when the earliest toast expires so toasts disappear on
+/// time even when no animation/input/Core events schedule repaints.
+fn schedule_toast_repaint(toasts: &ToastStack, ctx: &egui::Context, now: Instant) {
+    if let Some(delay) = next_toast_repaint(toasts, now) {
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -762,11 +814,36 @@ mod tests {
     }
 
     #[test]
+    fn toast_repaint_uses_earliest_expiry_and_saturates() {
+        let mut toasts = ToastStack::new(3);
+        let now = Instant::now();
+        assert_eq!(super::next_toast_repaint(&toasts, now), None);
+
+        toasts.push(ToastKind::Info, None, "five", now, Duration::from_secs(5));
+        toasts.push(ToastKind::Warning, None, "two", now, Duration::from_secs(2));
+        let delay = super::next_toast_repaint(&toasts, now).expect("scheduled");
+        assert!(delay >= Duration::from_secs(1));
+        assert!(delay <= Duration::from_secs(2));
+        assert_eq!(
+            super::next_toast_repaint(&toasts, now + Duration::from_secs(10)),
+            Some(Duration::ZERO)
+        );
+
+        toasts.prune(now + Duration::from_secs(10));
+        assert!(toasts.items().is_empty());
+        assert_eq!(
+            super::next_toast_repaint(&toasts, now + Duration::from_secs(10)),
+            None
+        );
+    }
+
+    #[test]
     fn ultra_app_runs_logic_and_ui_frames_headless() {
-        let (_dir, core) = spawn_core();
+        let (dir, core) = spawn_core();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = UltraApp::new(&cc, core);
+        let mut app = UltraApp::new_with_data_dir(&cc, core, dir.path().to_path_buf());
+        assert_eq!(app.data_dir, dir.path());
         let mut frame = eframe::Frame::_new_kittest();
 
         app.logic(&ctx, &mut frame);
