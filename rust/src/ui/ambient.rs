@@ -723,7 +723,10 @@ fn polyline(painter: &Painter, rect: Rect, points: &[(f32, f32)], color: Color32
     if points.len() < 2 {
         return;
     }
-    let pts: Vec<Pos2> = points.iter().map(|&(x, y)| screen(rect, x, y)).collect();
+    let mut pts = Vec::with_capacity(points.len());
+    for &(x, y) in points {
+        pts.push(screen(rect, x, y));
+    }
     painter.add(egui::Shape::line(pts, Stroke::new(width.max(0.5), color)));
 }
 
@@ -1777,7 +1780,21 @@ mod tests {
             let b = scene_params(shader, 2.5, 0.8, Vec2::new(0.25, 0.75));
             assert_eq!(a, b, "scene_params must be deterministic for {shader:?}");
             let c = scene_params(shader, 4.0, 0.8, Vec2::new(0.25, 0.75));
-            assert_ne!(a, c, "scene_params must change with t for {shader:?}");
+            // Ignore the stored `t` field itself: the animation math must differ.
+            let a_zero = SceneParams { t: 0.0, ..a };
+            let c_zero = SceneParams { t: 0.0, ..c };
+            assert_ne!(
+                a_zero, c_zero,
+                "scene_params animation fields must change with t for {shader:?}"
+            );
+            assert!(
+                a.wave != c.wave
+                    || a.pulse != c.pulse
+                    || a.phase != c.phase
+                    || a.grid_offset != c.grid_offset
+                    || a.particles != c.particles,
+                "scene_params must animate non-t fields for {shader:?}"
+            );
         }
     }
 
@@ -1825,7 +1842,16 @@ mod tests {
             for b in ALL_SHADERS.iter().skip(i + 1) {
                 let pa = scene_params(*a, 1.0, 1.0, Vec2::splat(0.5));
                 let pb = scene_params(*b, 1.0, 1.0, Vec2::splat(0.5));
-                assert_ne!(pa, pb, "{a:?} and {b:?} must not share params");
+                // Ignore the shader tag itself: the generated scene math must differ.
+                let na = SceneParams {
+                    shader: AmbientShaderId::SonMai,
+                    ..pa
+                };
+                let nb = SceneParams {
+                    shader: AmbientShaderId::SonMai,
+                    ..pb
+                };
+                assert_ne!(na, nb, "{a:?} and {b:?} must not share scene math");
             }
         }
     }
@@ -1839,11 +1865,12 @@ mod tests {
             Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(64.0, 48.0)),
         ];
         for rect in rects {
-            ctx.run_pass(egui::RawInput::default(), |ctx| {
-                let painter = Painter::new(ctx.clone(), egui::LayerId::background(), rect);
-                for shader in ALL_SHADERS {
-                    for interactive in [true, false] {
-                        for intensity in [0.0, 0.85] {
+            for shader in ALL_SHADERS {
+                for interactive in [true, false] {
+                    for intensity in [0.0, 0.85] {
+                        let output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+                            let painter =
+                                Painter::new(ctx.clone(), egui::LayerId::background(), rect);
                             paint_background(
                                 &painter,
                                 rect,
@@ -1853,11 +1880,21 @@ mod tests {
                                 Vec2::new(0.3, 0.7),
                                 interactive,
                             );
-                        }
+                        });
+                        assert!(
+                            !output.shapes.is_empty(),
+                            "no shapes emitted for {shader:?} in {rect:?}"
+                        );
+                        let primitives =
+                            ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                        assert!(
+                            !primitives.is_empty(),
+                            "no tessellated primitives for {shader:?} in {rect:?}"
+                        );
+                        output.drop_without_applying_deltas();
                     }
                 }
-            })
-            .drop_without_applying_deltas();
+            }
         }
     }
 
