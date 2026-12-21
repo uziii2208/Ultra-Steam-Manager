@@ -12,6 +12,8 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 use ultra_steam_manager::secrets::SecretVault;
+use ultra_steam_manager::services::artwork::ArtResolved;
+use ultra_steam_manager::services::free_games::FreeGamesService;
 use ultra_steam_manager::services::http::HttpClient;
 use ultra_steam_manager::services::local_steam::LocalSteam;
 use ultra_steam_manager::steam::engine::{QrLoginState, SteamEngine};
@@ -37,7 +39,19 @@ commands:
   status
   switch <key>
   logout [key]
-  persona <Online|Busy|Away|Snooze|LookingToTrade|LookingToPlay|Invisible> [--custom <text>]";
+  persona <Online|Busy|Away|Snooze|LookingToTrade|LookingToPlay|Invisible> [--custom <text>]
+  library [--refresh]
+  sam <appId>
+  sam-unlock <appId> <achId>...
+  sam-lock <appId> <achId>...
+  sam-stat <appId> <statId> <value>
+  idle <appId>...
+  idle-hold <seconds> <appId>...
+  idle-status
+  idle-stop
+  free-games [--refresh]
+  claim <appId> [--parent <parentAppId>]
+  art <appId> [cover|header|hero]";
 
 #[derive(Debug, PartialEq)]
 enum CliCommand {
@@ -56,6 +70,45 @@ enum CliCommand {
     Persona {
         state: String,
         custom: Option<String>,
+    },
+    Library {
+        refresh: bool,
+    },
+    Sam {
+        app_id: i32,
+    },
+    SamUnlock {
+        app_id: i32,
+        achievement_ids: Vec<String>,
+    },
+    SamLock {
+        app_id: i32,
+        achievement_ids: Vec<String>,
+    },
+    SamStat {
+        app_id: i32,
+        stat_id: String,
+        value: f64,
+    },
+    Idle {
+        app_ids: Vec<i32>,
+    },
+    IdleHold {
+        seconds: u64,
+        app_ids: Vec<i32>,
+    },
+    IdleStatus,
+    IdleStop,
+    FreeGames {
+        refresh: bool,
+    },
+    Claim {
+        app_id: i32,
+        parent_app_id: Option<i32>,
+    },
+    Art {
+        app_id: i32,
+        kind: String,
     },
 }
 
@@ -122,10 +175,191 @@ fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), Stri
             _ => return Err("usage: usm_cli logout [key]".to_string()),
         },
         "persona" => parse_persona(tail)?,
+        "library" => {
+            parse_refresh_command("library", tail).map(|refresh| CliCommand::Library { refresh })?
+        }
+        "sam" => {
+            let [app] = tail else {
+                return Err("usage: usm_cli sam <appId>".to_string());
+            };
+            CliCommand::Sam {
+                app_id: parse_positive_i32(app, "app id")?,
+            }
+        }
+        "sam-unlock" => {
+            let (app_id, achievement_ids) = parse_achievement_bulk("sam-unlock", tail)?;
+            CliCommand::SamUnlock {
+                app_id,
+                achievement_ids,
+            }
+        }
+        "sam-lock" => {
+            let (app_id, achievement_ids) = parse_achievement_bulk("sam-lock", tail)?;
+            CliCommand::SamLock {
+                app_id,
+                achievement_ids,
+            }
+        }
+        "sam-stat" => {
+            let [app, stat, value] = tail else {
+                return Err("usage: usm_cli sam-stat <appId> <statId> <value>".to_string());
+            };
+            let app_id = parse_positive_i32(app, "app id")?;
+            if stat.trim().is_empty() {
+                return Err("sam-stat requires a non-empty stat id".to_string());
+            }
+            let value = value
+                .parse::<f64>()
+                .map_err(|_| format!("invalid stat value: {value}"))?;
+            if !value.is_finite() {
+                return Err(format!("stat value must be finite: {value}"));
+            }
+            CliCommand::SamStat {
+                app_id,
+                stat_id: (*stat).to_string(),
+                value,
+            }
+        }
+        "idle" => {
+            if tail.is_empty() {
+                return Err("usage: usm_cli idle <appId>...".to_string());
+            }
+            let app_ids = parse_app_id_list(tail)?;
+            CliCommand::Idle { app_ids }
+        }
+        "idle-hold" => {
+            let Some((seconds_raw, app_args)) = tail.split_first() else {
+                return Err("usage: usm_cli idle-hold <seconds> <appId>...".to_string());
+            };
+            let seconds = seconds_raw
+                .parse::<u64>()
+                .map_err(|_| format!("invalid hold seconds: {seconds_raw}"))?;
+            if seconds == 0 {
+                return Err("hold seconds must be at least 1".to_string());
+            }
+            if app_args.is_empty() {
+                return Err("idle-hold requires at least one app id".to_string());
+            }
+            let app_ids = parse_app_id_list(app_args)?;
+            CliCommand::IdleHold { seconds, app_ids }
+        }
+        "idle-status" => {
+            if let Some(extra) = tail.first() {
+                return Err(format!("idle-status takes no arguments: {extra}"));
+            }
+            CliCommand::IdleStatus
+        }
+        "idle-stop" => {
+            if let Some(extra) = tail.first() {
+                return Err(format!("idle-stop takes no arguments: {extra}"));
+            }
+            CliCommand::IdleStop
+        }
+        "free-games" => parse_refresh_command("free-games", tail)
+            .map(|refresh| CliCommand::FreeGames { refresh })?,
+        "claim" => parse_claim(tail)?,
+        "art" => parse_art(tail)?,
         other => return Err(format!("unknown command: {other}\n{USAGE}")),
     };
 
     Ok((data_dir, command))
+}
+
+fn parse_positive_i32(raw: &str, label: &str) -> Result<i32, String> {
+    let value = raw
+        .parse::<i32>()
+        .map_err(|_| format!("invalid {label}: {raw}"))?;
+    if value <= 0 {
+        return Err(format!("{label} must be positive: {raw}"));
+    }
+    Ok(value)
+}
+
+fn parse_app_id_list(args: &[&str]) -> Result<Vec<i32>, String> {
+    args.iter()
+        .map(|raw| parse_positive_i32(raw, "app id"))
+        .collect()
+}
+
+fn parse_refresh_command(command: &str, tail: &[&str]) -> Result<bool, String> {
+    let mut refresh = false;
+    for arg in tail {
+        match *arg {
+            "--refresh" => refresh = true,
+            other => return Err(format!("unknown argument for {command}: {other}")),
+        }
+    }
+    Ok(refresh)
+}
+
+fn parse_achievement_bulk(command: &str, tail: &[&str]) -> Result<(i32, Vec<String>), String> {
+    let Some((app, ids)) = tail.split_first() else {
+        return Err(format!("usage: usm_cli {command} <appId> <achId>..."));
+    };
+    let app_id = parse_positive_i32(app, "app id")?;
+    if ids.is_empty() {
+        return Err(format!("{command} requires at least one achievement id"));
+    }
+    let mut achievement_ids = Vec::with_capacity(ids.len());
+    for id in ids {
+        if id.trim().is_empty() {
+            return Err(format!("{command} achievement id must not be empty"));
+        }
+        if id.starts_with('-') {
+            return Err(format!("unknown argument for {command}: {id}"));
+        }
+        achievement_ids.push((*id).to_string());
+    }
+    Ok((app_id, achievement_ids))
+}
+
+fn parse_claim(tail: &[&str]) -> Result<CliCommand, String> {
+    let Some((app, options)) = tail.split_first() else {
+        return Err("usage: usm_cli claim <appId> [--parent <parentAppId>]".to_string());
+    };
+    let app_id = parse_positive_i32(app, "app id")?;
+    let mut parent_app_id = None;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index] {
+            "--parent" => {
+                let Some(value) = options.get(index + 1) else {
+                    return Err("--parent requires a value".to_string());
+                };
+                parent_app_id = Some(parse_positive_i32(value, "parent app id")?);
+                index += 2;
+            }
+            other => return Err(format!("unknown argument for claim: {other}")),
+        }
+    }
+    Ok(CliCommand::Claim {
+        app_id,
+        parent_app_id,
+    })
+}
+
+fn parse_art(tail: &[&str]) -> Result<CliCommand, String> {
+    let (app, kind_arg) = match tail {
+        [app] => (*app, None),
+        [app, kind] => (*app, Some(*kind)),
+        _ => return Err("usage: usm_cli art <appId> [cover|header|hero]".to_string()),
+    };
+    let app_id = parse_positive_i32(app, "app id")?;
+    let kind = match kind_arg {
+        None => "cover".to_string(),
+        Some(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "cover" | "header" | "hero" => normalized,
+                _ => {
+                    return Err(format!(
+                        "unknown art kind: {raw} (expected cover, header or hero)"
+                    ));
+                }
+            }
+        }
+    };
+    Ok(CliCommand::Art { app_id, kind })
 }
 
 fn parse_login(tail: &[&str]) -> Result<CliCommand, String> {
@@ -244,10 +478,12 @@ async fn run(data_dir: PathBuf, command: CliCommand) -> Result<ExitCode, String>
         Storage::new(data_dir, Arc::new(vault))
             .map_err(|err| format!("không thể khởi tạo storage: {err}"))?,
     );
-    let local_steam = Arc::new(LocalSteam::new(HttpClient::new()));
+    let http = HttpClient::new();
+    let local_steam = Arc::new(LocalSteam::new(http.clone()));
 
     match command {
         CliCommand::Accounts => run_accounts(&storage, &local_steam),
+        CliCommand::FreeGames { refresh } => run_free_games(&storage, http, refresh).await,
         other => {
             let engine = SteamEngine::new(storage, local_steam);
             let result = run_with_engine(&engine, other).await;
@@ -255,6 +491,26 @@ async fn run(data_dir: PathBuf, command: CliCommand) -> Result<ExitCode, String>
             result
         }
     }
+}
+
+async fn run_free_games(
+    storage: &Storage,
+    http: HttpClient,
+    refresh: bool,
+) -> Result<ExitCode, String> {
+    let language = storage.get_preferences().language;
+    let service = FreeGamesService::new(http);
+    let catalog = service.get_free_events(&language, refresh).await;
+    print_json(&catalog)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn auto_resume(engine: &Arc<SteamEngine>) -> Result<(), String> {
+    engine
+        .initialize_and_auto_resume()
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 fn run_accounts(storage: &Storage, local_steam: &LocalSteam) -> Result<ExitCode, String> {
@@ -310,6 +566,125 @@ async fn run_with_engine(
                 .update_presence(&state, custom.as_deref())
                 .map_err(|err| err.to_string())?;
             print_json(&account)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Library { refresh } => {
+            auto_resume(engine).await?;
+            let games = engine
+                .get_games_library(refresh)
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&games)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Sam { app_id } => {
+            auto_resume(engine).await?;
+            let data = engine
+                .get_sam_data(app_id)
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&data)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::SamUnlock {
+            app_id,
+            achievement_ids,
+        } => {
+            auto_resume(engine).await?;
+            let data = engine
+                .update_sam_achievements(app_id, &achievement_ids, &[])
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&data)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::SamLock {
+            app_id,
+            achievement_ids,
+        } => {
+            auto_resume(engine).await?;
+            let data = engine
+                .update_sam_achievements(app_id, &[], &achievement_ids)
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&data)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::SamStat {
+            app_id,
+            stat_id,
+            value,
+        } => {
+            auto_resume(engine).await?;
+            let updates = vec![(stat_id, value)];
+            let data = engine
+                .update_sam_stats(app_id, &updates)
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&data)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Idle { app_ids } => {
+            auto_resume(engine).await?;
+            let status = engine
+                .set_idling_apps(&app_ids)
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&status)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::IdleHold { seconds, app_ids } => {
+            auto_resume(engine).await?;
+            let initial = engine
+                .set_idling_apps(&app_ids)
+                .await
+                .map_err(|err| err.to_string())?;
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let final_status = engine.get_idling_status();
+            engine
+                .stop_all_idling()
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&json!({ "initial": initial, "final": final_status }))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::IdleStatus => {
+            auto_resume(engine).await?;
+            let status = engine.get_idling_status();
+            print_json(&status)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::IdleStop => {
+            auto_resume(engine).await?;
+            let status = engine
+                .stop_all_idling()
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&status)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::FreeGames { .. } => {
+            Err("internal error: free-games does not use the engine".to_string())
+        }
+        CliCommand::Claim {
+            app_id,
+            parent_app_id,
+        } => {
+            auto_resume(engine).await?;
+            let (granted, message) = engine
+                .claim_free_license(app_id, parent_app_id)
+                .await
+                .map_err(|err| err.to_string())?;
+            print_json(&json!({ "granted": granted, "message": message }))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Art { app_id, kind } => {
+            let payload = match engine.artwork().resolve(app_id, &kind).await {
+                Some(ArtResolved::LocalFile(path)) => json!({ "localFile": path }),
+                Some(ArtResolved::Url(url)) => json!({ "url": url }),
+                None => serde_json::Value::Null,
+            };
+            print_json(&payload)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -533,5 +908,196 @@ mod tests {
         let rendered = render_qr("https://s.team/q/1/abc").unwrap();
         assert!(!rendered.is_empty());
         assert!(rendered.contains('\u{2588}') || rendered.contains(' '));
+    }
+
+    #[test]
+    fn parses_phase3_commands_and_flags() {
+        assert_eq!(
+            p(&["library"]).unwrap(),
+            (None, CliCommand::Library { refresh: false })
+        );
+        assert_eq!(
+            p(&["library", "--refresh"]).unwrap(),
+            (None, CliCommand::Library { refresh: true })
+        );
+        assert_eq!(
+            p(&["--data-dir", "/tmp/d", "library", "--refresh"]).unwrap(),
+            (
+                Some(PathBuf::from("/tmp/d")),
+                CliCommand::Library { refresh: true }
+            )
+        );
+        assert_eq!(
+            p(&["library", "--data-dir", "/tmp/d", "--refresh"]).unwrap(),
+            (
+                Some(PathBuf::from("/tmp/d")),
+                CliCommand::Library { refresh: true }
+            )
+        );
+        assert_eq!(
+            p(&["sam", "730"]).unwrap(),
+            (None, CliCommand::Sam { app_id: 730 })
+        );
+        assert_eq!(
+            p(&["sam-unlock", "730", "ACH_A", "ACH_B"]).unwrap(),
+            (
+                None,
+                CliCommand::SamUnlock {
+                    app_id: 730,
+                    achievement_ids: vec!["ACH_A".into(), "ACH_B".into()]
+                }
+            )
+        );
+        assert_eq!(
+            p(&["sam-lock", "730", "ACH_A"]).unwrap(),
+            (
+                None,
+                CliCommand::SamLock {
+                    app_id: 730,
+                    achievement_ids: vec!["ACH_A".into()]
+                }
+            )
+        );
+        assert_eq!(
+            p(&["sam-stat", "730", "StatId", "12.5"]).unwrap(),
+            (
+                None,
+                CliCommand::SamStat {
+                    app_id: 730,
+                    stat_id: "StatId".into(),
+                    value: 12.5
+                }
+            )
+        );
+        assert_eq!(
+            p(&["idle", "10", "20"]).unwrap(),
+            (
+                None,
+                CliCommand::Idle {
+                    app_ids: vec![10, 20]
+                }
+            )
+        );
+        assert_eq!(
+            p(&["idle-hold", "8", "10"]).unwrap(),
+            (
+                None,
+                CliCommand::IdleHold {
+                    seconds: 8,
+                    app_ids: vec![10]
+                }
+            )
+        );
+        assert_eq!(p(&["idle-status"]).unwrap(), (None, CliCommand::IdleStatus));
+        assert_eq!(p(&["idle-stop"]).unwrap(), (None, CliCommand::IdleStop));
+        assert_eq!(
+            p(&["free-games"]).unwrap(),
+            (None, CliCommand::FreeGames { refresh: false })
+        );
+        assert_eq!(
+            p(&["free-games", "--refresh"]).unwrap(),
+            (None, CliCommand::FreeGames { refresh: true })
+        );
+        assert_eq!(
+            p(&["claim", "123"]).unwrap(),
+            (
+                None,
+                CliCommand::Claim {
+                    app_id: 123,
+                    parent_app_id: None
+                }
+            )
+        );
+        assert_eq!(
+            p(&["claim", "123", "--parent", "456"]).unwrap(),
+            (
+                None,
+                CliCommand::Claim {
+                    app_id: 123,
+                    parent_app_id: Some(456)
+                }
+            )
+        );
+        assert_eq!(
+            p(&["art", "730"]).unwrap(),
+            (
+                None,
+                CliCommand::Art {
+                    app_id: 730,
+                    kind: "cover".into()
+                }
+            )
+        );
+        assert_eq!(
+            p(&["art", "730", "header"]).unwrap(),
+            (
+                None,
+                CliCommand::Art {
+                    app_id: 730,
+                    kind: "header".into()
+                }
+            )
+        );
+        assert_eq!(
+            p(&["art", "730", "HERO"]).unwrap(),
+            (
+                None,
+                CliCommand::Art {
+                    app_id: 730,
+                    kind: "hero".into()
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_phase3_arguments() {
+        assert!(p(&["library", "--unknown"]).is_err());
+        assert!(p(&["library", "extra"]).is_err());
+        assert!(p(&["library", "0"]).is_err());
+        assert!(p(&["sam"]).is_err());
+        assert!(p(&["sam", "0"]).is_err());
+        assert!(p(&["sam", "-5"]).is_err());
+        assert!(p(&["sam", "abc"]).is_err());
+        assert!(p(&["sam", "730", "extra"]).is_err());
+        assert!(p(&["sam-unlock", "730"]).is_err());
+        assert!(p(&["sam-unlock", "0", "ACH"]).is_err());
+        assert!(p(&["sam-unlock", "730", "--flag"]).is_err());
+        assert!(p(&["sam-unlock", "730", ""]).is_err());
+        assert!(p(&["sam-lock", "730"]).is_err());
+        assert!(p(&["sam-lock", "730", "--flag"]).is_err());
+        assert!(p(&["sam-stat", "730", "stat"]).is_err());
+        assert!(p(&["sam-stat", "730", "stat", "notnum"]).is_err());
+        assert!(p(&["sam-stat", "730", "stat", "NaN"]).is_err());
+        assert!(p(&["sam-stat", "730", "stat", "inf"]).is_err());
+        assert!(p(&["sam-stat", "0", "stat", "1"]).is_err());
+        assert!(p(&["sam-stat", "730", "", "1"]).is_err());
+        assert!(p(&["idle"]).is_err());
+        assert!(p(&["idle", "0"]).is_err());
+        assert!(p(&["idle", "730", "-1"]).is_err());
+        assert!(p(&["idle", "730", "x"]).is_err());
+        assert!(p(&["idle-hold"]).is_err());
+        assert!(p(&["idle-hold", "8"]).is_err());
+        assert!(p(&["idle-hold", "0", "730"]).is_err());
+        assert!(p(&["idle-hold", "-1", "730"]).is_err());
+        assert!(p(&["idle-hold", "8", "0"]).is_err());
+        assert!(p(&["idle-status", "extra"]).is_err());
+        assert!(p(&["idle-stop", "extra"]).is_err());
+        assert!(p(&["free-games", "--unknown"]).is_err());
+        assert!(p(&["free-games", "extra"]).is_err());
+        assert!(p(&["claim"]).is_err());
+        assert!(p(&["claim", "0"]).is_err());
+        assert!(p(&["claim", "-1"]).is_err());
+        assert!(p(&["claim", "123", "--parent"]).is_err());
+        assert!(p(&["claim", "123", "--parent", "0"]).is_err());
+        assert!(p(&["claim", "123", "--parent", "abc"]).is_err());
+        assert!(p(&["claim", "123", "--unknown"]).is_err());
+        assert!(p(&["claim", "123", "extra"]).is_err());
+        assert!(p(&["art"]).is_err());
+        assert!(p(&["art", "730", "cover", "extra"]).is_err());
+        assert!(p(&["art", "0"]).is_err());
+        assert!(p(&["art", "730", "banner"]).is_err());
+        assert!(p(&["art", "730", "unknown"]).is_err());
+        assert!(p(&["art", "730", ""]).is_err());
     }
 }

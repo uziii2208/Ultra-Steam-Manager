@@ -145,3 +145,98 @@ cargo run --bin usm_cli -- status
 ```
 
 Không chia sẻ URL QR hoặc file `secrets.key`/`sessions.json` chứa dữ liệu phiên.
+
+## Headless CLI — lệnh Phase 3
+
+Bổ sung các lệnh dữ liệu lõi Phase 3 vào `usm_cli`: thư viện game, đọc/ghi SAM
+(SAM achievements/stats), treo game (idling), free games, nhận free license và
+resolve artwork. Mọi kết quả vẫn in JSON pretty ra stdout (camelCase), lỗi ra
+stderr, exit code `0` thành công / `1` lỗi runtime / `2` lỗi cú pháp.
+
+### Các lệnh mới
+
+| Lệnh | Mô tả | Output JSON |
+|---|---|---|
+| `library [--refresh]` | Hợp nhất thư viện game (Unified Player/PICS, Web API/Community XML, local ACF, cache + artwork); `--refresh` bỏ qua cache | mảng `GameItem` (`appId`, `name`, `playtimeMinutes`, …, artwork URL nếu có) |
+| `sam <appId>` | Đọc achievements + stats SAM của app (read-only, schema cache/local/Web API fallback) | `GameSamData` (`appId`, `gameName`, `achievements[]`, `stats[]`, `source`) |
+| `sam-unlock <appId> <achId>...` | Mở khoá 1+ achievement (ghi lên tài khoản Steam thật) | `GameSamData` sau khi ghi |
+| `sam-lock <appId> <achId>...` | Khoá lại 1+ achievement (ghi lên tài khoản Steam thật) | `GameSamData` sau khi ghi |
+| `sam-stat <appId> <statId> <value>` | Gán stat num = `value` (số thực hữu hạn; ghi lên tài khoản Steam thật) | `GameSamData` sau khi ghi |
+| `idle <appId>...` | Đặt danh sách app treo (1+ app id), gửi broadcast In-Game rồi thoát | `IdlingStatus` |
+| `idle-hold <seconds> <appId>...` | Đặt app treo, giữ phiên `seconds` giây (>= 1, heartbeat/timer engine chạy trong lúc sleep), chụp trạng thái cuối, rồi `stop_all_idling` | `{ "initial": IdlingStatus, "final": IdlingStatus }` |
+| `idle-status` | Trạng thái idling hiện tại | `IdlingStatus` |
+| `idle-stop` | Dừng toàn bộ treo game thủ công | `IdlingStatus` |
+| `free-games [--refresh]` | Lấy catalog giveaway + free trending từ Steam Store (ngôn ngữ theo preference `language`; `--refresh` bỏ cache 15 phút) | `FreeSteamEventsCatalog` (`fetchedAtUnixMs`, `giveaways[]`, `trendingFree[]`) |
+| `claim <appId> [--parent <parentAppId>]` | Nhận free license cho app/package (có thể cần `--parent` với DLC/package) | `{ "granted": bool, "message": string }` |
+| `art <appId> [cover\|header\|hero]` | Resolve artwork 4 tầng (local librarycache → cache → StoreBrowse → fallback); kind mặc định `cover`; kind sai là lỗi cú pháp | `{ "localFile": "<path>" }`, `{ "url": "<url>" }` hoặc `null` |
+
+Quy tắc:
+
+- `library`, `sam`, `sam-unlock`, `sam-lock`, `sam-stat`, `idle`, `idle-hold`,
+  `idle-status`, `idle-stop`, `claim` gọi `initialize_and_auto_resume()` trước
+  (như `persona`); resume lỗi → in lỗi ra stderr và exit `1`. Không có tài khoản
+  active thì `library` trả về `[]` (exit `0`).
+- `free-games` và `art` không cần đăng nhập/CM session. `free-games` cần mạng;
+  nếu Steam Store không truy cập được, service trả catalog rỗng (`giveaways: []`,
+  `trendingFree: []`) và vẫn exit `0`.
+- App id, parent app id, achievement/stat id phải hợp lệ: app id là số nguyên
+  dương, `idle-hold` seconds >= 1, `sam-unlock`/`sam-lock` cần ít nhất 1
+  achievement id, `sam-stat` value là `f64` hữu hạn (không NaN/inf), `--parent`
+  cần giá trị. Tham số thừa/không rõ là lỗi cú pháp (exit `2`).
+- **Cảnh báo SAM write:** `sam-unlock`, `sam-lock`, `sam-stat` ghi lên tài khoản
+  Steam thật qua SteamKit CM. Chỉ chạy khi bạn thật sự muốn thay đổi dữ liệu
+  achievement/stat (và nên chọn app test rồi khôi phục lại).
+- `claim` gọi Steam Store; với app đã sở hữu có thể trả `granted: false` kèm
+  thông báo (đã sở hữu/cần giỏ hàng/…). Không nhận giveaway lạ khi chưa có ý kiến
+  chủ tài khoản.
+- Lệnh nào cũng dùng chung `--data-dir <path>` (đặt trước/sau command) và các
+  biến môi trường `USM_DATA_DIR`, `USM_STEAM_PATH`, `USM_VAULT_BACKEND=file` như
+  trên.
+
+### E2E Phase 3 (cần quét QR một lần cho tài khoản thật)
+
+```bash
+cd rust
+export PATH="$HOME/.cargo/bin:$PATH"
+rm -rf /tmp/usm-e2e-p3
+export USM_DATA_DIR=/tmp/usm-e2e-p3 USM_VAULT_BACKEND=file
+
+# 1. Đăng nhập QR (cần người quét bằng Steam Mobile; chờ tối đa 180s)
+cargo run --bin usm_cli -- login qr
+
+# 2. Xác nhận phiên CM đã đăng nhập
+cargo run --bin usm_cli -- status        # isCmLoggedOn = true
+
+# 3. Thư viện game (bỏ cache)
+cargo run --bin usm_cli -- library --refresh
+
+# 4. Đọc SAM của game sở hữu có schema (read-only)
+cargo run --bin usm_cli -- sam 730
+
+# 5. Treo game giữ phiên 8 giây, in trạng thái ban đầu/cuối rồi tự dừng
+cargo run --bin usm_cli -- idle-hold 8 730
+
+# 6. Catalog free games (nếu store.steampowered.com bị chặn sẽ trả list rỗng, exit 0)
+cargo run --bin usm_cli -- free-games
+
+# 7. Resolve artwork (local librarycache hoặc URL)
+cargo run --bin usm_cli -- art 730 cover
+cargo run --bin usm_cli -- art 730 header
+
+# 8. Claim — chỉ chạy khi có sự đồng ý hoặc với app đã sở hữu
+# cargo run --bin usm_cli -- claim 1794830
+
+# 9. Kiểm tra vault rồi dọn thư mục tạm
+stat -c '%a %n' /tmp/usm-e2e-p3/secrets.key   # phải là 600
+grep -o '"refreshToken": *"[^"]*"' /tmp/usm-e2e-p3/sessions.json  # phải bắt đầu enc:v1
+rm -rf /tmp/usm-e2e-p3
+```
+
+SAM write E2E (`sam-unlock`, `sam-lock`, `sam-stat`) không chạy tự động vì thay
+đổi dữ liệu tài khoản thật; khi cần, chạy trên app test và khôi phục:
+
+```bash
+cargo run --bin usm_cli -- sam-unlock <appId> <achievementId>
+cargo run --bin usm_cli -- sam-lock <appId> <achievementId>
+cargo run --bin usm_cli -- sam-stat <appId> <statId> <value>
+```
