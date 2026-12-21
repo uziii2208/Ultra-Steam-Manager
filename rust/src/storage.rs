@@ -314,15 +314,9 @@ impl Storage {
         fs::create_dir_all(&root).map_err(io_error)?;
         fs::create_dir_all(root.join(CACHE_DIR)).map_err(io_error)?;
 
-        let stored_prefs: StoredPreferences =
-            load_or_create(&root.join(PREFERENCES_FILE), StoredPreferences::default())?;
-        let preferences = stored_prefs.into_preferences(&vault);
-        let sessions: StoredSessionsDocument =
-            load_or_create(&root.join(SESSIONS_FILE), StoredSessionsDocument::default())?;
-        let user_lists: StoredUserListsDocument = load_or_create(
-            &root.join(USER_LISTS_FILE),
-            StoredUserListsDocument::default(),
-        )?;
+        let preferences = load_preferences(&root.join(PREFERENCES_FILE), &vault)?;
+        let sessions = load_sessions(&root.join(SESSIONS_FILE))?;
+        let user_lists = load_user_lists(&root.join(USER_LISTS_FILE))?;
 
         Ok(Self {
             root,
@@ -604,25 +598,170 @@ fn write_json<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result<(), 
     save_atomic(path, &bytes)
 }
 
-fn load_or_create<T>(path: &Path, default_value: T) -> Result<T, StorageError>
-where
-    T: Serialize + DeserializeOwned,
-{
+/// Read a JSON file as a generic value.
+///
+/// Returns `Ok(None)` when the file is missing or contains syntactically
+/// invalid JSON (so callers can rewrite fresh defaults). Valid JSON that has
+/// the wrong shape is still returned and handled field-by-field by callers.
+fn read_json_value(path: &Path) -> Result<Option<serde_json::Value>, StorageError> {
     match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
-            Ok(value) => Ok(value),
-            Err(_) => {
-                // Only rewrite after we have decided the existing file is unusable.
-                write_json(path, &default_value, true)?;
-                Ok(default_value)
-            }
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => Ok(Some(value)),
+            Err(_) => Ok(None),
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            write_json(path, &default_value, true)?;
-            Ok(default_value)
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(io_error(err)),
     }
+}
+
+fn write_fresh_default<T: Serialize>(path: &Path, default_value: &T) -> Result<(), StorageError> {
+    write_json(path, default_value, true)
+}
+
+fn apply_json_field<T: DeserializeOwned>(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    target: &mut T,
+) {
+    let Some(value) = obj.get(key) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_value::<T>(value.clone()) {
+        *target = parsed;
+    }
+}
+
+fn load_preferences(path: &Path, vault: &SecretVault) -> Result<AppPreferences, StorageError> {
+    let Some(value) = read_json_value(path)? else {
+        write_fresh_default(path, &StoredPreferences::default())?;
+        return Ok(AppPreferences::default());
+    };
+    let Some(obj) = value.as_object() else {
+        return Ok(AppPreferences::default());
+    };
+    Ok(parse_stored_preferences(obj).into_preferences(vault))
+}
+
+fn parse_stored_preferences(obj: &serde_json::Map<String, serde_json::Value>) -> StoredPreferences {
+    let mut stored = StoredPreferences::default();
+    apply_json_field(obj, "language", &mut stored.language);
+    apply_json_field(obj, "theme", &mut stored.theme);
+    apply_json_field(obj, "font", &mut stored.font);
+    apply_json_field(obj, "cardStyle", &mut stored.card_style);
+    apply_json_field(
+        obj,
+        "customBackgroundDataUrl",
+        &mut stored.custom_background_data_url,
+    );
+    apply_json_field(obj, "disableTooltips", &mut stored.disable_tooltips);
+    apply_json_field(obj, "closeToTray", &mut stored.close_to_tray);
+    apply_json_field(obj, "startMinimized", &mut stored.start_minimized);
+    apply_json_field(obj, "antiAway", &mut stored.anti_away);
+    apply_json_field(obj, "steamWebApiKey", &mut stored.steam_web_api_key);
+    apply_json_field(
+        obj,
+        "steamSessionIdCookie",
+        &mut stored.steam_session_id_cookie,
+    );
+    apply_json_field(
+        obj,
+        "steamLoginSecureCookie",
+        &mut stored.steam_login_secure_cookie,
+    );
+    apply_json_field(obj, "discordRpcEnabled", &mut stored.discord_rpc_enabled);
+    apply_json_field(obj, "discordRpcMode", &mut stored.discord_rpc_mode);
+    apply_json_field(
+        obj,
+        "discordRpcCustomAppId",
+        &mut stored.discord_rpc_custom_app_id,
+    );
+    apply_json_field(
+        obj,
+        "discordRpcCustomState",
+        &mut stored.discord_rpc_custom_state,
+    );
+    apply_json_field(obj, "discordRpcClientId", &mut stored.discord_rpc_client_id);
+    apply_json_field(
+        obj,
+        "discordRpcShowButton",
+        &mut stored.discord_rpc_show_button,
+    );
+    apply_json_field(obj, "ambientForceMotion", &mut stored.ambient_force_motion);
+    apply_json_field(obj, "ambientIntensity", &mut stored.ambient_intensity);
+    apply_json_field(obj, "ambientFps", &mut stored.ambient_fps);
+    apply_json_field(obj, "ambientInteractive", &mut stored.ambient_interactive);
+    stored
+}
+
+fn load_sessions(path: &Path) -> Result<StoredSessionsDocument, StorageError> {
+    let Some(value) = read_json_value(path)? else {
+        write_fresh_default(path, &StoredSessionsDocument::default())?;
+        return Ok(StoredSessionsDocument::default());
+    };
+    let mut document = StoredSessionsDocument::default();
+    let Some(obj) = value.as_object() else {
+        return Ok(document);
+    };
+    document.active_account_key = obj
+        .get("activeAccountKey")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    if let Some(serde_json::Value::Array(entries)) = obj.get("accounts") {
+        document.accounts = entries
+            .iter()
+            .filter_map(|entry| serde_json::from_value::<StoredAccountRecord>(entry.clone()).ok())
+            .collect();
+    }
+    Ok(document)
+}
+
+fn parse_int_array(value: Option<&serde_json::Value>) -> Vec<i32> {
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| i32::try_from(item.as_i64()?).ok())
+        .collect()
+}
+
+fn load_user_lists(path: &Path) -> Result<StoredUserListsDocument, StorageError> {
+    let Some(value) = read_json_value(path)? else {
+        write_fresh_default(path, &StoredUserListsDocument::default())?;
+        return Ok(StoredUserListsDocument::default());
+    };
+    let mut document = StoredUserListsDocument::default();
+    let Some(obj) = value.as_object() else {
+        return Ok(document);
+    };
+    document.favorites = parse_int_array(obj.get("favorites"));
+    document.auto_idle_app_ids = parse_int_array(obj.get("autoIdleAppIds"));
+    apply_json_field(obj, "autoIdleEnabled", &mut document.auto_idle_enabled);
+    if let Some(serde_json::Value::Object(tu)) = obj.get("timedUnlocker") {
+        apply_json_field(
+            tu,
+            "intervalMinSec",
+            &mut document.timed_unlocker.interval_min_sec,
+        );
+        apply_json_field(
+            tu,
+            "intervalMaxSec",
+            &mut document.timed_unlocker.interval_max_sec,
+        );
+        apply_json_field(
+            tu,
+            "idleWhileUnlocking",
+            &mut document.timed_unlocker.idle_while_unlocking,
+        );
+        apply_json_field(tu, "skipHidden", &mut document.timed_unlocker.skip_hidden);
+        if let Some(serde_json::Value::Array(entries)) = tu.get("queue") {
+            document.timed_unlocker.queue = entries
+                .iter()
+                .filter_map(|entry| serde_json::from_value::<QueuedGameRef>(entry.clone()).ok())
+                .collect();
+        }
+    }
+    Ok(document)
 }
 
 fn random_hex(byte_len: usize) -> Result<String, StorageError> {
@@ -879,5 +1018,84 @@ mod tests {
             let n = e.unwrap().file_name().to_string_lossy().to_string();
             assert!(!n.contains(".tmp-"), "leftover temp file {n}");
         }
+    }
+
+    #[test]
+    fn sessions_wrong_typed_record_does_not_discard_valid_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sessions.json"),
+            r#"{
+                "activeAccountKey": "steamkit:1",
+                "accounts": [
+                    {"key":"steamkit:1","mode":"steamkit","steamId":"1","username":"one","personaName":"One","personaState":"Online","lastUsedUnixMs":100},
+                    {"key":"steamkit:bad","mode":"steamkit","steamId":"bad","username":"bad","personaName":"Bad","personaState":"Online","lastUsedUnixMs":"oops"},
+                    {"key":"steamkit:2","mode":"steamkit","steamId":"2","username":"two","personaName":"Two","personaState":"Busy","lastUsedUnixMs":200}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let vault = Arc::new(SecretVault::from_key([1u8; 32]));
+        let s = Storage::new(dir.path().to_path_buf(), vault).unwrap();
+
+        assert_eq!(s.active_account_key().as_deref(), Some("steamkit:1"));
+        assert!(s.find_record("steamkit:1").is_some());
+        assert!(s.find_record("steamkit:2").is_some());
+        assert!(s.find_record("steamkit:bad").is_none());
+        let profiles = s.saved_account_profiles();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].key, "steamkit:2");
+        assert_eq!(profiles[1].key, "steamkit:1");
+    }
+
+    #[test]
+    fn preferences_wrong_typed_fields_keep_valid_fields_and_default_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("preferences.json"),
+            r#"{"language":"en-US","cardStyle":123,"ambientFps":"fast","theme":"aurora"}"#,
+        )
+        .unwrap();
+        let vault = Arc::new(SecretVault::from_key([1u8; 32]));
+        let s = Storage::new(dir.path().to_path_buf(), vault).unwrap();
+        let p = s.get_preferences();
+        assert_eq!(p.language, "en-US");
+        assert_eq!(p.theme, "aurora");
+        assert_eq!(p.card_style, "cover");
+        assert_eq!(p.ambient_fps, 30);
+    }
+
+    #[test]
+    fn user_lists_wrong_typed_fields_and_entries_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("user_lists.json"),
+            r#"{
+                "favorites": [730, "bad", 440, 1.5, 9999999999999],
+                "autoIdleAppIds": [10, null, -1, "x", 20],
+                "autoIdleEnabled": "yes",
+                "timedUnlocker": {
+                    "intervalMinSec": "bad",
+                    "intervalMaxSec": 45,
+                    "idleWhileUnlocking": false,
+                    "skipHidden": "no",
+                    "queue": [{"appId":1,"name":"A"},{"appId":"x"},{"appId":2,"name":"B"}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let vault = Arc::new(SecretVault::from_key([1u8; 32]));
+        let s = Storage::new(dir.path().to_path_buf(), vault).unwrap();
+
+        assert_eq!(s.favorites(), vec![730, 440]);
+        assert_eq!(s.auto_idle_config(), (vec![10, -1, 20], false));
+        let tu = s.timed_unlocker_settings();
+        assert_eq!(tu.interval_min_sec, 30);
+        assert_eq!(tu.interval_max_sec, 45);
+        assert!(!tu.idle_while_unlocking);
+        assert!(!tu.skip_hidden);
+        assert_eq!(tu.queue.len(), 2);
+        assert_eq!(tu.queue[0].app_id, 1);
+        assert_eq!(tu.queue[1].app_id, 2);
     }
 }
